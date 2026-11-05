@@ -23,6 +23,9 @@ interface Schedule {
 	vehicleAtStop: boolean;
 	vehicleJourneyRef?: string;
 	type?: 'departure' | 'arrival';
+	lineRef?: string;
+	hasDeletedStop?: boolean;
+	hasAddedStop?: boolean;
 }
 
 interface Disruption {
@@ -66,6 +69,69 @@ function cleanLineRef(lineRef: string): string | null {
 	cleaned = cleaned.replace(/^Line::/, '');
 	
 	return cleaned;
+}
+
+/**
+ * Récupère les statuts trajet (arrêts supprimés/ajoutés) via l'API trajet en mode summary.
+ * Met à jour les schedules en place et retourne true si au moins un statut a changé.
+ * Appelé en différé après l'affichage des horaires pour ne pas bloquer l'ouverture du marker,
+ * puis périodiquement (toutes les 2 min) contrairement aux horaires SIRI (30 s).
+ */
+export async function refreshTripStatuses(schedules: Schedule[]): Promise<boolean> {
+	const uniqueRefs = new Map<string, { ref: string; lineRef: string; group: Schedule[] }>();
+	for (const s of schedules) {
+		if (s.vehicleJourneyRef && s.lineRef) {
+			const key = `${s.vehicleJourneyRef}|${s.lineRef}`;
+			let entry = uniqueRefs.get(key);
+			if (!entry) {
+				entry = { ref: s.vehicleJourneyRef, lineRef: s.lineRef, group: [] };
+				uniqueRefs.set(key, entry);
+			}
+			entry.group.push(s);
+		}
+	}
+
+	let changed = false;
+	const checks = Array.from(uniqueRefs.values()).map(async ({ ref, lineRef, group }) => {
+		try {
+			const res = await fetch(`/api/idfm/trajet.json?id=${encodeURIComponent(ref)}&line=${encodeURIComponent(lineRef)}&summary=1`);
+			if (!res.ok) return;
+			const data = (await res.json()) as { hasDeletedStop?: boolean; hasAddedStop?: boolean };
+			const hasDeletedStop = data.hasDeletedStop === true;
+			const hasAddedStop = data.hasAddedStop === true;
+			for (const s of group) {
+				if (s.hasDeletedStop !== hasDeletedStop || s.hasAddedStop !== hasAddedStop) {
+					s.hasDeletedStop = hasDeletedStop;
+					s.hasAddedStop = hasAddedStop;
+					changed = true;
+				}
+			}
+		} catch (err) {
+			console.warn('Failed to check deleted/added stops for', ref, err);
+		}
+	});
+
+	await Promise.all(checks);
+	return changed;
+}
+
+/**
+ * Reporte les statuts trajet connus (badges) sur une nouvelle liste d'horaires,
+ * pour ne pas les perdre à chaque rafraîchissement SIRI (30 s).
+ */
+export function carryOverTripStatus(previous: Schedule[], next: Schedule[]): void {
+	const known = new Map<string, Schedule>();
+	for (const s of previous) {
+		if (s.vehicleJourneyRef) known.set(s.vehicleJourneyRef, s);
+	}
+	for (const s of next) {
+		if (!s.vehicleJourneyRef) continue;
+		const prev = known.get(s.vehicleJourneyRef);
+		if (prev) {
+			s.hasDeletedStop = prev.hasDeletedStop;
+			s.hasAddedStop = prev.hasAddedStop;
+		}
+	}
 }
 
 /**
@@ -116,7 +182,10 @@ export async function fetchStopSchedules(monitoringRef: string, lineRef: string,
 		}
 		
 		console.log('✅ Horaires récupérés:', data.Siri?.ServiceDelivery?.StopMonitoringDelivery?.[0]?.MonitoredStopVisit?.length || 0, 'passages trouvés');
-		return parseSchedulesData(data, cleanedLineRef);
+		// Les statuts trajet (badges arrêts supprimés/ajoutés) sont chargés en différé
+		// via refreshTripBadges pour afficher les horaires en priorité
+		const schedules = parseSchedulesData(data, cleanedLineRef);
+		return schedules;
 		
 	} catch (error) {
 		console.error('Error in fetchStopSchedules:', error);
@@ -184,7 +253,10 @@ function parseSchedulesData(data: any, requestedLineRef: string | null = null): 
 					vehicleJourneyRef = match[0];
 				}
 			}
-			
+
+			const visitLine = journey.LineRef?.value || journey.LineRef || requestedLineRef || '';
+			const lineRef = cleanLineRef(visitLine) || undefined;
+
 			if (aimedTime || expectedTime) {
 				schedules.push({
 					destination: destinationName,
@@ -195,6 +267,7 @@ function parseSchedulesData(data: any, requestedLineRef: string | null = null): 
 					journeyNote: journeyNote,
 					vehicleAtStop: vehicleAtStop,
 					vehicleJourneyRef: vehicleJourneyRef,
+					lineRef: lineRef,
 					type: 'departure' // Par défaut IDFM c'est presque toujours des départs
 				});
 			}
@@ -662,18 +735,18 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 		const tdTime = document.createElement('td');
 		tdTime.className = 'whitespace-nowrap px-2 py-1.5';
 		if (isCancelled) tdTime.className += ' line-through text-red-600';
-		
+
 		const timeContainer = document.createElement('div');
 		timeContainer.className = 'flex items-center gap-1';
-		
+
 		const timeSpan = document.createElement('span');
 		timeSpan.className = 'font-medium tabular-nums';
 		const isTrain = routeType === 'RER' || routeType === 'Grandes lignes' || routeType === 'Transilien';
-		
+
 		if (isDelayed && isTrain) timeSpan.className += ' line-through text-slate-500';
 		timeSpan.textContent = timeStr;
 		timeContainer.appendChild(timeSpan);
-		
+
 		if (isTrain && isDelayed && expectedTime && aimedTime) {
 			const expectedTimeStr = expectedTime.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 			const delaySpan = document.createElement('span');
@@ -681,7 +754,7 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 			delaySpan.textContent = expectedTimeStr;
 			timeContainer.appendChild(delaySpan);
 		}
-		
+
 		if (vehicleAtStop) {
 			const trainIcon = document.createElement('img');
 			trainIcon.src = '/train_at_station.svg';
@@ -690,7 +763,45 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 			trainIcon.title = 'Train à quai';
 			timeContainer.appendChild(trainIcon);
 		}
-		
+
+		// Badges de perturbations à droite, empilés si les deux sont présents
+		const hasBothBadges = schedule.hasDeletedStop && schedule.hasAddedStop;
+
+		if (hasBothBadges) {
+			const badgesContainer = document.createElement('div');
+			badgesContainer.className = 'flex flex-col gap-0.5';
+
+			const deletedIcon = document.createElement('span');
+			deletedIcon.className = 'inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800';
+			deletedIcon.textContent = '⚠ Arrêt supprimé';
+			deletedIcon.title = 'Au moins un arrêt est supprimé sur ce trajet';
+			badgesContainer.appendChild(deletedIcon);
+
+			const addedIcon = document.createElement('span');
+			addedIcon.className = 'inline-flex items-center rounded bg-green-100 px-1.5 py-0.5 text-[9px] font-semibold text-green-800';
+			addedIcon.textContent = '+ Arrêt ajouté';
+			addedIcon.title = 'Au moins un arrêt est ajouté sur ce trajet';
+			badgesContainer.appendChild(addedIcon);
+
+			timeContainer.appendChild(badgesContainer);
+		} else {
+			if (schedule.hasDeletedStop) {
+				const deletedIcon = document.createElement('span');
+				deletedIcon.className = 'inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800';
+				deletedIcon.textContent = '⚠ Arrêt supprimé';
+				deletedIcon.title = 'Au moins un arrêt est supprimé sur ce trajet';
+				timeContainer.appendChild(deletedIcon);
+			}
+
+			if (schedule.hasAddedStop) {
+				const addedIcon = document.createElement('span');
+				addedIcon.className = 'inline-flex items-center rounded bg-green-100 px-1.5 py-0.5 text-[9px] font-semibold text-green-800';
+				addedIcon.textContent = '+ Arrêt ajouté';
+				addedIcon.title = 'Au moins un arrêt est ajouté sur ce trajet';
+				timeContainer.appendChild(addedIcon);
+			}
+		}
+
 		tdTime.appendChild(timeContainer);
 		tr.appendChild(tdTime);
 		
@@ -859,9 +970,12 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 		</div>
 	`;
 	tableWrapper.appendChild(timelineWrapper);
-	
+
+	const lineParam = schedule.lineRef ? `&line=${encodeURIComponent(schedule.lineRef)}` : '';
+	const fetchUrl = `/api/idfm/trajet.json?id=${encodeURIComponent(uuid)}${lineParam}`;
+
 	try {
-		const res = await fetch(`/api/idfm/trajet.json?id=${uuid}`);
+		const res = await fetch(fetchUrl);
 		if (!res.ok) throw new Error("API Error");
 		const data = (await res.json()) as any;
 		
@@ -887,38 +1001,71 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 		timelineHeader.className = "bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600 border-b border-slate-200";
 		timelineHeader.innerHTML = `Trajet ${schedule.journeyNote ? `<span class="bg-blue-100 text-blue-800 px-1 py-0.5 rounded">${schedule.journeyNote}</span>` : ""} vers <b>${schedule.destination}</b>`;
 		container.appendChild(timelineHeader);
-		
+
+		const disruptionNotice = document.createElement("div");
+		disruptionNotice.className = "hidden border-b px-3 py-1.5 text-[10px] font-semibold";
+		container.appendChild(disruptionNotice);
+
 		const timelineList = document.createElement("div");
 		timelineList.className = "flex flex-col py-3 timeline-list-container";
-		
+
 		const renderListContent = (data: any) => {
 			timelineList.innerHTML = "";
 			const nowStr = new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).replace(/:/g, "");
-			
-			// Find the index of the first stop that is in the future
-			let firstFutureIdx = data.stops.findIndex((stop: any) => {
-				const timeToUse = stop.expectedDepartureTime || stop.expectedArrivalTime || stop.aimedDepartureTime || stop.aimedArrivalTime;
-				return timeToUse >= nowStr;
-			});
+
+			// Check if there are added or deleted stops and show appropriate notice
+			const hasAddedStops = data.stops.some((stop: any) => stop.isAdded === true);
+			const hasDeletedStops = data.stops.some((stop: any) => stop.status === 'cancelled');
+
+			if (hasAddedStops && hasDeletedStops) {
+				disruptionNotice.textContent = "ℹ️ Ce trajet comporte des modifications : arrêts supprimés et arrêts ajoutés";
+				disruptionNotice.className = "border-b border-orange-200 bg-orange-50 px-3 py-1.5 text-[10px] font-semibold text-orange-800";
+				disruptionNotice.classList.remove("hidden");
+			} else if (hasAddedStops) {
+				disruptionNotice.textContent = "ℹ️ Ce trajet comporte des arrêts supplémentaires ajoutés";
+				disruptionNotice.className = "border-b border-green-200 bg-green-50 px-3 py-1.5 text-[10px] font-semibold text-green-800";
+				disruptionNotice.classList.remove("hidden");
+			} else if (hasDeletedStops) {
+				disruptionNotice.textContent = "ℹ️ Ce trajet comporte des arrêts supprimés";
+				disruptionNotice.className = "border-b border-orange-200 bg-orange-50 px-3 py-1.5 text-[10px] font-semibold text-orange-800";
+				disruptionNotice.classList.remove("hidden");
+			} else {
+				disruptionNotice.classList.add("hidden");
+			}
+
+			// Find the index of the first upcoming stop.
+			// In SIRI ET, stops already departed by the train are omitted, so upcoming stops have stop.realtime === true.
+			let firstFutureIdx = data.stops.findIndex((stop: any) => stop.realtime === true);
+			if (firstFutureIdx === -1) {
+				// Fallback if real-time ET is unavailable or train completed: compare times against now
+				firstFutureIdx = data.stops.findIndex((stop: any) => {
+					const timeToUse = stop.expectedDepartureTime || stop.expectedArrivalTime || stop.aimedDepartureTime || stop.aimedArrivalTime;
+					return timeToUse && timeToUse >= nowStr;
+				});
+			}
 			if (firstFutureIdx === -1) firstFutureIdx = data.stops.length - 1; // Train is at the end or past end
-			
+
 			data.stops.forEach((stop: any, index: number) => {
 				const item = document.createElement("div");
 				item.className = "flex items-stretch min-h-[36px] group";
-				
+
 				const formatT = (t: string) => t && t.length >= 4 ? t.substring(0, 2) + ":" + t.substring(2, 4) : "--:--";
 				const expTime = stop.expectedDepartureTime || stop.expectedArrivalTime;
 				const aimTime = stop.aimedDepartureTime || stop.aimedArrivalTime;
-				
+
 				const isPast = index < firstFutureIdx;
 				const isCurrent = index === firstFutureIdx;
 				const isCancelled = stop.status === "cancelled";
-				const hasDelay = expTime && aimTime && expTime !== aimTime;
+				const isAdded = stop.isAdded === true;
+				// Le retard est calculé côté serveur à partir des timestamps SIRI (gère le passage de minuit).
+				// Les arrêts sans info temps réel gardent l'horaire théorique.
+				const delayMinutes = typeof stop.delayMinutes === "number" ? stop.delayMinutes : 0;
+				const hasDelay = Boolean(stop.realtime && delayMinutes > 0);
 
 				// Column 1: Time
 				const timeDiv = document.createElement("div");
 				timeDiv.className = "w-[48px] shrink-0 text-right pr-3 flex flex-col justify-center tabular-nums leading-none";
-				
+
 				if (isCancelled) {
 					timeDiv.innerHTML = `<span class="line-through text-slate-400 text-[11px]">${formatT(aimTime)}</span>`;
 				} else if (hasDelay) {
@@ -930,10 +1077,10 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 				// Column 2: Track line and dot
 				const trackDiv = document.createElement("div");
 				trackDiv.className = "w-4 shrink-0 relative flex flex-col items-center justify-center";
-				
+
 				const isFirst = index === 0;
 				const isLast = index === data.stops.length - 1;
-				
+
 				// Line segments
 				if (!isFirst) {
 					const topHalf = document.createElement("div");
@@ -941,20 +1088,22 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 					topHalf.className = `absolute top-0 w-1.5 h-1/2 ${topColor}`;
 					trackDiv.appendChild(topHalf);
 				}
-				
+
 				if (!isLast) {
 					const bottomHalf = document.createElement("div");
 					const bottomColor = isPast ? "bg-slate-300" : "bg-blue-600";
 					bottomHalf.className = `absolute bottom-0 w-1.5 h-1/2 ${bottomColor}`;
 					trackDiv.appendChild(bottomHalf);
 				}
-				
+
 				// Dot
 				const dot = document.createElement("div");
 				let dotClass = "h-2 w-2 rounded-full border-[1.5px] border-slate-300 bg-white z-10 ring-[2px] ring-white";
-				
+
 				if (isCancelled) {
 					dotClass = "h-2.5 w-2.5 rounded-full border-[2px] border-orange-500 bg-white z-10 ring-[2px] ring-white";
+				} else if (isAdded) {
+					dotClass = "h-2.5 w-2.5 rounded-full border-[2px] border-green-600 bg-white z-10 ring-[2px] ring-white";
 				} else if (isCurrent) {
 					dotClass = "h-3.5 w-3.5 rounded-full border-[3px] border-blue-600 bg-white z-10 ring-[3px] ring-white shadow-[0_0_0_6px_rgba(37,99,235,0.15)]";
 				} else if (!isPast) {
@@ -962,21 +1111,43 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 				}
 				dot.className = dotClass;
 				trackDiv.appendChild(dot);
-				
-				// Column 3: Name
+
+				// Column 3: Name & details
 				const nameDiv = document.createElement("div");
-				nameDiv.className = `flex-1 pl-3 flex flex-col justify-center py-1.5`;
-				
-				let nameHtml = `<span class="text-[12px] leading-snug tracking-tight ${isPast ? 'text-slate-500' : (isCurrent ? 'text-slate-900 font-bold' : 'text-slate-800 font-semibold')} ${isCancelled ? 'line-through opacity-70' : ''}">${stop.name}</span>`;
+				nameDiv.className = `flex-1 pl-3 flex flex-col justify-center py-1.5 min-w-0`;
+
+				const hasPlatform = stop.platform && stop.platform !== "-";
+				const platformBadge = hasPlatform
+					? `<span class="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded ${isPast ? 'bg-slate-50 text-slate-400 border border-slate-200' : 'bg-slate-100 text-slate-700 border border-slate-300'}">Voie ${stop.platform}</span>`
+					: "";
+
+				let statusSubline = "";
 				if (isCancelled) {
-					nameHtml += `<span class="text-[9px] text-orange-600 font-bold uppercase tracking-wider mt-0.5">Supprimé</span>`;
+					statusSubline = `<span class="text-[9px] text-orange-600 font-bold uppercase tracking-wider mt-0.5">Supprimé</span>`;
+				} else if (isAdded) {
+					statusSubline = `<span class="text-[9px] text-green-700 font-bold uppercase tracking-wider mt-0.5">Ajouté</span>`;
+				} else if (isPast) {
+					statusSubline = `<span class="text-[9px] text-slate-400 font-medium mt-0.5">Déjà desservi</span>`;
+				} else if (stop.proximity) {
+					statusSubline = `<span class="text-[9px] font-bold text-blue-600 mt-0.5 flex items-center gap-1"><span class="h-1.5 w-1.5 rounded-full bg-blue-600 animate-pulse"></span>${stop.proximity}</span>`;
+				} else if (isCurrent) {
+					statusSubline = `<span class="text-[9px] font-semibold text-blue-600 mt-0.5">Prochain arrêt</span>`;
 				}
-				nameDiv.innerHTML = nameHtml;
-				
+
+				nameDiv.innerHTML = `
+					<div class="flex items-center justify-between gap-1.5">
+						<span class="text-[12px] leading-snug tracking-tight truncate ${isPast ? 'text-slate-500' : (isCurrent ? 'text-slate-900 font-bold' : 'text-slate-800 font-semibold')} ${isCancelled ? 'line-through opacity-70' : ''} ${isAdded ? 'text-green-800' : ''}" title="${stop.name}">
+							${stop.name}${delayMinutes > 0 ? ` <span class="ml-1 rounded bg-orange-100 px-1 py-0.5 text-[9px] font-bold text-orange-700">+${delayMinutes} min</span>` : ''}
+						</span>
+						${platformBadge}
+					</div>
+					${statusSubline}
+				`;
+
 				item.appendChild(timeDiv);
 				item.appendChild(trackDiv);
 				item.appendChild(nameDiv);
-				
+
 				timelineList.appendChild(item);
 			});
 		};
@@ -989,7 +1160,7 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 		// Add refresh function to wrapper
 		(timelineWrapper as any).refresh = async () => {
 			try {
-				const res = await fetch(`/api/idfm/trajet.json?id=${uuid}`);
+				const res = await fetch(fetchUrl);
 				if (!res.ok) return;
 				const newData = (await res.json()) as any;
 				if (!newData.stops || newData.stops.length === 0) return;
