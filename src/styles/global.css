@@ -36,3 +36,7 @@
 .gm-style .gm-bundled-control-on-bottom {
     bottom: 217px !important;
 }
+
+#deck-line-tooltip {
+    will-change: left, top;
+}

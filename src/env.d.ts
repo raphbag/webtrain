@@ -3,7 +3,7 @@
 type Runtime = import("@astrojs/cloudflare").Runtime<Env>;
 
 declare namespace App {
-	interface Locals extends Runtime {}
+	type Locals = Runtime;
 }
 
 declare namespace Cloudflare {
@@ -16,7 +16,7 @@ declare namespace Cloudflare {
 	}
 }
 
-interface Env extends Cloudflare.Env {}
+type Env = Cloudflare.Env;
 
 interface ImportMetaEnv {
 	// Clés API publiques (accessibles côté client)

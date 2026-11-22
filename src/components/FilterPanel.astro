@@ -26,6 +26,8 @@
 </div>
 
 <script>
+	import type { LineBounds, TransitLineRenderer } from '../scripts/transitLineRenderer';
+
 	// Module pour gérer les filtres de lignes de transport
 	interface LineData {
 		routeId: string;
@@ -34,6 +36,8 @@
 		routeType: string;
 		properties: any;
 		polylines: any[];
+		bounds?: LineBounds;
+		segmentCount?: number;
 		visible: boolean;
 		imageUrl?: string;
 		originalRouteId?: string;
@@ -58,10 +62,15 @@
 				categories: Categories;
 				map: any | null;
 				allStops: { [routeId: string]: any[] };
+				renderer?: TransitLineRenderer | null;
 			};
+			transitRenderer?: TransitLineRenderer | null;
 			buildFilterUI: () => void;
 			showFilterPanel: () => void;
 			updateStopsVisibility?: () => void;
+			focusLineOnMap?: (routeId: string, lockSelection?: boolean) => void;
+			isolateLine?: (routeId: string) => void;
+			showAllLines?: () => void;
 			google?: any;
 		}
 	}
@@ -98,39 +107,97 @@
 		}
 	}
 
+	function applyBatchLineVisibility(updates: Array<[string, boolean]>) {
+		const { allLines, map } = window.filterPanelData;
+		if (updates.length === 0) return;
+
+		for (const [routeId, visible] of updates) {
+			const line = allLines[routeId];
+			if (!line) continue;
+			line.visible = visible;
+			if (!window.transitRenderer && map && Array.isArray(line.polylines)) {
+				line.polylines.forEach(polyline => {
+					polyline.setMap(visible ? map : null);
+				});
+			}
+			const checkbox = document.querySelector(`.line-checkbox[data-route-id="${routeId}"]`) as HTMLInputElement | null;
+			if (checkbox) checkbox.checked = visible;
+		}
+
+		window.transitRenderer?.setMultipleLineVisibility(updates);
+		if (window.updateStopsVisibility) {
+			window.updateStopsVisibility();
+		}
+	}
+
 	// Fonction pour sélectionner toutes les lignes
 	function selectAllLines() {
 		const { allLines, categories } = window.filterPanelData;
-		Object.keys(allLines).forEach(routeId => toggleLine(routeId, true));
+		const updates: Array<[string, boolean]> = Object.keys(allLines).map(routeId => [routeId, true]);
+		applyBatchLineVisibility(updates);
 		Object.keys(categories).forEach(updateCategoryCheckbox);
 	}
 
 	// Fonction pour désélectionner toutes les lignes
 	function deselectAllLines() {
 		const { allLines, categories } = window.filterPanelData;
-		Object.keys(allLines).forEach(routeId => toggleLine(routeId, false));
+		const updates: Array<[string, boolean]> = Object.keys(allLines).map(routeId => [routeId, false]);
+		applyBatchLineVisibility(updates);
 		Object.keys(categories).forEach(updateCategoryCheckbox);
 	}
 
 	// Fonction pour afficher/masquer une ligne
-	function toggleLine(routeId: string, visible: boolean) {
+	function toggleLine(routeId: string, visible: boolean, skipRender = false) {
 		const { allLines, map } = window.filterPanelData;
 		const line = allLines[routeId];
-		if (!line || !map) return;
-		
+		if (!line) return;
+
 		line.visible = visible;
-		line.polylines.forEach(polyline => {
-			polyline.setMap(visible ? map : null);
-		});
-		
-		// Mettre à jour l'affichage des arrêts
-		if (window.updateStopsVisibility) {
-			window.updateStopsVisibility();
+		if (!skipRender) {
+			if (window.transitRenderer) {
+				window.transitRenderer.setLineVisibility(routeId, visible);
+			} else if (map && Array.isArray(line.polylines)) {
+				line.polylines.forEach(polyline => {
+					polyline.setMap(visible ? map : null);
+				});
+			}
+			if (window.updateStopsVisibility) {
+				window.updateStopsVisibility();
+			}
 		}
-		
+
 		// Mettre à jour la checkbox
-		const checkbox = document.querySelector(`.line-checkbox[data-route-id="${routeId}"]`) as HTMLInputElement;
+		const checkbox = document.querySelector(`.line-checkbox[data-route-id="${routeId}"]`) as HTMLInputElement | null;
 		if (checkbox) checkbox.checked = visible;
+	}
+
+	function isolateLine(routeId: string) {
+		const { allLines } = window.filterPanelData;
+		if (!allLines[routeId]) return;
+
+		const filterToggle = document.getElementById('filterActiveToggle') as HTMLInputElement | null;
+		const categoriesContainer = document.getElementById('filterCategories');
+		if (filterToggle) filterToggle.checked = true;
+		if (categoriesContainer) {
+			categoriesContainer.classList.remove('opacity-50', 'pointer-events-none');
+		}
+
+		const updates: Array<[string, boolean]> = Object.keys(allLines).map(id => [id, id === routeId]);
+		applyBatchLineVisibility(updates);
+		updateAllCategoryCheckboxes();
+		window.focusLineOnMap?.(routeId, true);
+	}
+
+	function showAllLines() {
+		const filterToggle = document.getElementById('filterActiveToggle') as HTMLInputElement | null;
+		const categoriesContainer = document.getElementById('filterCategories');
+		if (filterToggle) filterToggle.checked = false;
+		if (categoriesContainer) {
+			categoriesContainer.classList.add('opacity-50', 'pointer-events-none');
+		}
+
+		selectAllLines();
+		updateAllCategoryCheckboxes();
 	}
 
 	// Fonction pour mettre à jour la checkbox de catégorie
@@ -363,6 +430,11 @@
 					<input type="checkbox" class="line-checkbox mr-2" ${line.visible ? 'checked' : ''} data-route-id="${line.routeId}" aria-label="Afficher/masquer la ligne ${line.routeName}">
 					${lineVisual}
 					<span class="line-name flex-1 font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.2)]">${line.routeName}</span>
+					<button type="button" class="focus-line-btn ml-1.5 p-1 rounded-md text-white/60 hover:text-white hover:bg-white/20 transition-colors cursor-pointer shrink-0" aria-label="Centrer sur la ligne ${line.routeName}" title="Centrer sur la ligne">
+						<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+							<path fill-rule="evenodd" d="M9.69 18.933l.003.001C9.89 19.02 10 19 10 19s.11.02.308-.066l.002-.001.006-.003.018-.008a5.741 5.741 0 00.281-.14c.186-.096.446-.24.757-.433.62-.384 1.445-.966 2.274-1.765C15.302 14.988 17 12.493 17 9A7 7 0 103 9c0 3.492 1.698 5.988 3.355 7.584a13.731 13.731 0 002.273 1.765 11.842 11.842 0 00.976.544l.062.029.018.008.006.003zM10 11.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5z" clip-rule="evenodd" />
+						</svg>
+					</button>
 				`;
 				linesList.appendChild(lineItem);
 				
@@ -373,6 +445,35 @@
 					toggleLine(line.routeId, target.checked);
 					updateCategoryCheckbox(categoryName);
 				});
+
+				// Survol synchronisé avec le rendu WebGL
+				lineItem.addEventListener('mouseenter', () => {
+					if (line.visible) {
+						window.transitRenderer?.setHoveredLine(line.routeId);
+					}
+				});
+				lineItem.addEventListener('mouseleave', () => {
+					window.transitRenderer?.setHoveredLine(null);
+				});
+
+				// Centrer la carte sur la ligne
+				const focusBtn = lineItem.querySelector('.focus-line-btn') as HTMLButtonElement | null;
+				if (focusBtn) {
+					focusBtn.addEventListener('click', (e) => {
+						e.stopPropagation();
+						if (!line.visible) {
+							const filterToggle = document.getElementById('filterActiveToggle') as HTMLInputElement | null;
+							const categoriesContainer = document.getElementById('filterCategories');
+							if (filterToggle && !filterToggle.checked) {
+								filterToggle.checked = true;
+								categoriesContainer?.classList.remove('opacity-50', 'pointer-events-none');
+							}
+							toggleLine(line.routeId, true);
+							updateCategoryCheckbox(categoryName);
+						}
+						window.focusLineOnMap?.(line.routeId, true);
+					});
+				}
 			});
 			
 			categoryDiv.appendChild(header);
@@ -387,7 +488,8 @@
 					e.stopPropagation();
 					const checkbox = target as HTMLInputElement;
 					const checked = checkbox.checked;
-					routeIds.forEach(id => toggleLine(id, checked));
+					const updates: Array<[string, boolean]> = routeIds.map(id => [id, checked]);
+					applyBatchLineVisibility(updates);
 					updateCategoryCheckbox(categoryName);
 					return;
 				}
@@ -426,6 +528,8 @@
 	// Exposer les fonctions globalement
 	window.buildFilterUI = buildFilterUI;
 	window.showFilterPanel = showFilterPanel;
+	window.isolateLine = isolateLine;
+	window.showAllLines = showAllLines;
 
 	// Initialiser les event listeners
 	document.addEventListener('DOMContentLoaded', () => {

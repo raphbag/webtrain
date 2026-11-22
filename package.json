@@ -13,6 +13,10 @@
   "dependencies": {
     "@astrojs/cloudflare": "^14.3.2",
     "@astrojs/node": "^11.1.6",
+    "@deck.gl/core": "^9.4.1",
+    "@deck.gl/extensions": "^9.4.1",
+    "@deck.gl/google-maps": "^9.4.1",
+    "@deck.gl/layers": "^9.4.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^25.9.7",
     "astro": "^7.3.3",

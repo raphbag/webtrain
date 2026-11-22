@@ -10,6 +10,8 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 	if (typeof window !== 'undefined') {
 		// @ts-ignore
 		window.getStopMonitoring = () => import('../scripts/stopMonitoring');
+		// @ts-ignore
+		window.getTransitLineRenderer = () => import('../scripts/transitLineRenderer');
 	}
 </script>
 
@@ -35,6 +37,7 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 	let map;
 
 	let currentInfoWindow = null; // InfoWindow actuellement ouverte
+	let currentInfoWindowKind = null; // 'line' | 'stop' | null
 	let currentRefreshInterval = null; // Intervalle d'actualisation actuel
 	let currentLoadSchedules = null; // Fonction de chargement actuelle
 	let markerPositionMap = new Map(); // Map pour suivre les positions
@@ -106,10 +109,22 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 		// Coordonnées de Paris
 		const position = { lat: 48.852969, lng: 2.349903 };
 
-		// Charger les bibliothèques Maps et Marker
-		const { Map } = await google.maps.importLibrary("maps");
-		const { AdvancedMarkerElement, PinElement } = await google.maps.importLibrary("marker");
-		const {ColorScheme} = await google.maps.importLibrary("core");
+		// Charger les bibliothèques Maps, Marker et le moteur WebGL deck.gl en parallèle
+		const rendererModulePromise = window.getTransitLineRenderer
+			? window.getTransitLineRenderer()
+			: Promise.resolve(null);
+
+		const [
+			{ Map },
+			{ AdvancedMarkerElement, PinElement },
+			{ ColorScheme },
+			rendererModule
+		] = await Promise.all([
+			google.maps.importLibrary("maps"),
+			google.maps.importLibrary("marker"),
+			google.maps.importLibrary("core"),
+			rendererModulePromise
+		]);
 		
 
 		// Créer la carte en 3D
@@ -145,12 +160,34 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 		// Stocker les classes pour utilisation ultérieure
 		window.markerLibrary = { AdvancedMarkerElement, PinElement };
 
+		let transitRenderer = null;
+		if (rendererModule && rendererModule.TransitLineRenderer) {
+			transitRenderer = new rendererModule.TransitLineRenderer({
+				map,
+				onLineClick: (routeId, coordinate) => {
+					const line = window.filterPanelData?.allLines?.[routeId];
+					if (!line) return;
+					transitRenderer.setSelectedLine(routeId);
+					openLineInfoWindow(line, { lat: coordinate[1], lng: coordinate[0] });
+				},
+				onClearSelection: () => {
+					if (currentInfoWindow && currentInfoWindowKind === 'line') {
+						currentInfoWindow.close();
+						currentInfoWindow = null;
+						currentInfoWindowKind = null;
+					}
+				}
+			});
+		}
+		window.transitRenderer = transitRenderer;
+
 		// Initialiser le stockage global pour le filtre
 		window.filterPanelData = {
 			allLines: {},
 			categories: {},
 			map: map,
-			allStops: {}
+			allStops: {},
+			renderer: transitRenderer
 		};
 		
 		// Afficher les arrêts uniquement si très zoomé et dans la zone visible
@@ -167,10 +204,13 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 		
 		try {
 			// Réinitialiser les données
-			allLines = {};
-			categories = {};
-			allStops = {};
+			window.filterPanelData.allLines = {};
+			window.filterPanelData.categories = {};
+			window.filterPanelData.allStops = {};
+			markerPositionMap.clear();
 			let drawn = 0;
+			let segmentSeq = 0;
+			const rawSegments = [];
 			const bounds = new google.maps.LatLngBounds();
 			
 			// Utiliser les requêtes lancées globalement
@@ -194,33 +234,28 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 						                  feature.properties.colourweb_hexa ? 
 						                  `#${feature.properties.colourweb_hexa}` : 
 						                  '#FF0000';
-						const mode = feature.properties.type === 'sncf' ? 'Grandes lignes' : feature.properties.mode || '';
+						const isSncf = feature.properties.type === 'sncf' || feature.properties.data_source === 'sncf';
+						const mode = isSncf ? 'Grandes lignes' : feature.properties.mode || '';
 						const reseau = feature.properties.reseau || '';
 						
 						// Déterminer la catégorie selon le mode et le réseau
 						let category = 'Autre';
-						let weight = 4;
 						
 						// Ordre de priorité pour la classification
 						if (feature.properties.metro === 1 || mode === 'METRO') {
 							category = 'Métro';
-							weight = 5;
 						} else if (feature.properties.tramway === 1 || mode === 'TRAMWAY') {
 							category = 'Tram';
-							weight = 4;
 						} else if (mode === 'Grandes lignes' || mode === 'INTERCITES' || mode === 'TGV' || mode === 'TER') {
 							category = 'Grandes lignes';
-							weight = 4;
 						} else if (feature.properties.rer === 1 || (reseau.startsWith('RER') && mode !== 'TER')) {
 							category = 'RER';
-							weight = 5;
 						} else if (mode === 'TRAIN' || feature.properties.train === 1) {
 							if (routeName.match(/TRAIN [HJKLNPRUV]$/)) {
 								category = 'Transilien';
 							} else {
 								category = 'Grandes lignes';
 							}
-							weight = 4;
 						}
 						
 						const uniqueKey = `${category}_${routeName}`;
@@ -244,21 +279,33 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 								: `https://data.iledefrance-mobilites.fr${pictoPath}`;
 						}
 						
-						const polylines = createPolylinesFromGeometry(
-							feature.geometry, 
-							routeColor, 
-							routeName, 
-							weight,
-							bounds,
-							feature.properties
-						);
+						const featureBounds = { north: -90, south: 90, east: -180, west: 180 };
+						const paths = extractLinePaths(feature.geometry, featureBounds, bounds);
 						
-						if (polylines.length === 0) continue;
+						if (paths.length === 0) continue;
+
+						for (const path of paths) {
+							rawSegments.push({
+								id: `${uniqueKey}__${segmentSeq++}`,
+								routeId: uniqueKey,
+								routeName,
+								routeType: category,
+								routeColorHex: routeColor,
+								path,
+								isSncf,
+								properties: feature.properties
+							});
+						}
 						
 						if (window.filterPanelData.allLines[uniqueKey]) {
-							window.filterPanelData.allLines[uniqueKey].polylines.push(...polylines);
-							if (!window.filterPanelData.allLines[uniqueKey].originalRouteId && routeId) {
-								window.filterPanelData.allLines[uniqueKey].originalRouteId = routeId;
+							const existingLine = window.filterPanelData.allLines[uniqueKey];
+							existingLine.segmentCount = (existingLine.segmentCount || 0) + paths.length;
+							existingLine.bounds = mergeLineBounds(existingLine.bounds, featureBounds);
+							if (!existingLine.originalRouteId && routeId) {
+								existingLine.originalRouteId = routeId;
+							}
+							if (!existingLine.imageUrl && lineImageUrl) {
+								existingLine.imageUrl = lineImageUrl;
 							}
 						} else {
 							window.filterPanelData.allLines[uniqueKey] = {
@@ -267,7 +314,9 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 								routeColor,
 								routeType: category,
 								properties: feature.properties,
-								polylines,
+								polylines: [],
+								bounds: featureBounds,
+								segmentCount: paths.length,
 								visible: true,
 								imageUrl: lineImageUrl,
 								originalRouteId: routeId
@@ -289,7 +338,11 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 					}
 				}
 				
-				console.log(`✅ ${drawn} lignes ferrées traitées`);
+				console.log(`✅ ${drawn} lignes ferrées traitées (${rawSegments.length} segments GPU)`);
+
+				if (window.transitRenderer) {
+					window.transitRenderer.setData(window.filterPanelData.allLines, rawSegments);
+				}
 				
 				// Charger les gares en utilisant les données déjà en cours de fetch
 				console.log('📡 Traitement des gares...');
@@ -531,6 +584,15 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 				}
 				
 				console.log(`✅ ${stopsLoaded} gares chargées (${stopsSkipped} ignorées - lignes non trouvées ou sans idrefligc)`);
+
+				if (window.transitRenderer) {
+					Object.values(window.filterPanelData.allLines).forEach(line => {
+						window.transitRenderer.updateLineMeta(line.routeId, {
+							imageUrl: line.imageUrl,
+							stopCount: line.stops?.length || 0
+						});
+					});
+				}
 				
 				// Afficher initialement selon le zoom
 				updateStopsVisibility();
@@ -661,6 +723,10 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 
 		// Info-bulle au clic
 		const openStopInfoWindow = async () => {
+			if (window.transitRenderer) {
+				window.transitRenderer.notifyMarkerClick();
+			}
+
 			// Fermer l'infoWindow précédente si elle existe
 			if (currentInfoWindow) {
 				currentInfoWindow.close();
@@ -746,7 +812,12 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 			
 			// Stocker l'infoWindow actuelle
 			currentInfoWindow = infoWindow;
+			currentInfoWindowKind = 'stop';
 			infoWindow.open(map);
+
+			if (window.transitRenderer && line?.routeId) {
+				window.transitRenderer.setSelectedLine(line.routeId);
+			}
 			
 			// Fonction pour charger les horaires et perturbations
 			const loadSchedules = async () => {
@@ -826,6 +897,10 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 				}
 				currentLoadSchedules = null;
 				currentInfoWindow = null;
+				currentInfoWindowKind = null;
+				if (window.transitRenderer) {
+					window.transitRenderer.setSelectedLine(null);
+				}
 				
 				// Nettoyer l'état des perturbations déroulées pour cette station
 				// Cela permet de remettre toutes les perturbations fermées par défaut à la prochaine ouverture
@@ -844,108 +919,213 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 		return marker;
 	}
 
-	function createPolylinesFromGeometry(geometry, color, name, weight, bounds, properties) {
-		const polylines = [];
-		
-		if (!geometry || !geometry.coordinates) return polylines;
-
-		// Parser les coordonnées selon le type de géométrie
-		if (geometry.type === 'LineString') {
-			const path = geometry.coordinates.map(coord => {
-				const latLng = new google.maps.LatLng(coord[1], coord[0]);
-				bounds.extend(latLng);
-				return latLng;
-			});
-			polylines.push(createPolyline(path, color, name, weight, properties));
-		} else if (geometry.type === 'MultiLineString') {
-			geometry.coordinates.forEach(lineString => {
-				const path = lineString.map(coord => {
-					const latLng = new google.maps.LatLng(coord[1], coord[0]);
-					bounds.extend(latLng);
-					return latLng;
-				});
-				polylines.push(createPolyline(path, color, name, weight, properties));
-			});
+	function sanitizePathCoords(coords, lineBounds, globalBounds) {
+		if (!Array.isArray(coords)) return null;
+		const clean = [];
+		for (const coord of coords) {
+			if (!Array.isArray(coord) || coord.length < 2) continue;
+			const lng = Number(coord[0]);
+			const lat = Number(coord[1]);
+			if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue;
+			clean.push([lng, lat]);
+			if (globalBounds) {
+				globalBounds.extend(new google.maps.LatLng(lat, lng));
+			}
+			if (lineBounds) {
+				if (lat > lineBounds.north) lineBounds.north = lat;
+				if (lat < lineBounds.south) lineBounds.south = lat;
+				if (lng > lineBounds.east) lineBounds.east = lng;
+				if (lng < lineBounds.west) lineBounds.west = lng;
+			}
 		}
-		
-		return polylines;
+		return clean.length >= 2 ? clean : null;
 	}
 
-	function createPolyline(path, color, name, weight, properties) {
-		// Créer une polyline avec geodesic: false pour afficher exactement les coordonnées brutes
-		const polyline = new google.maps.Polyline({
-			path: path,
-			geodesic: false,
-			strokeColor: color,
-			strokeOpacity: 0.75,
-			strokeWeight: weight,
-			map: map,
-			clickable: true
+	function extractLinePaths(geometry, lineBounds, globalBounds) {
+		const paths = [];
+		if (!geometry || !geometry.coordinates) return paths;
+
+		if (geometry.type === 'LineString') {
+			const path = sanitizePathCoords(geometry.coordinates, lineBounds, globalBounds);
+			if (path) paths.push(path);
+		} else if (geometry.type === 'MultiLineString') {
+			for (const lineString of geometry.coordinates) {
+				const path = sanitizePathCoords(lineString, lineBounds, globalBounds);
+				if (path) paths.push(path);
+			}
+		}
+		return paths;
+	}
+
+	function mergeLineBounds(a, b) {
+		if (!a) return b;
+		if (!b) return a;
+		return {
+			north: Math.max(a.north, b.north),
+			south: Math.min(a.south, b.south),
+			east: Math.max(a.east, b.east),
+			west: Math.min(a.west, b.west)
+		};
+	}
+
+	function focusLineOnMap(routeId, lockSelection = true) {
+		const line = window.filterPanelData?.allLines?.[routeId];
+		if (!line) return;
+
+		if (lockSelection && window.transitRenderer) {
+			window.transitRenderer.setSelectedLine(routeId);
+		}
+
+		const b = line.bounds;
+		if (!map || !b || b.north < b.south || b.east < b.west) return;
+
+		const gBounds = new google.maps.LatLngBounds(
+			new google.maps.LatLng(b.south, b.west),
+			new google.maps.LatLng(b.north, b.east)
+		);
+
+		let padding = { top: 88, left: 24, right: 24, bottom: 48 };
+		if (window.innerWidth >= 768) {
+			const panel = document.getElementById('filterPanel');
+			const rect = panel && !panel.classList.contains('hidden') ? panel.getBoundingClientRect() : null;
+			const leftPad = rect && rect.width > 0
+				? Math.min(Math.round(rect.right + 28), Math.round(window.innerWidth * 0.42))
+				: 360;
+			padding = { top: 96, left: leftPad, right: 48, bottom: 48 };
+		}
+
+		map.fitBounds(gBounds, padding);
+	}
+	window.focusLineOnMap = focusLineOnMap;
+
+	function openLineInfoWindow(line, latLng) {
+		if (!map || !line) return;
+
+		if (currentInfoWindow) {
+			currentInfoWindow.close();
+		}
+		if (currentRefreshInterval) {
+			clearInterval(currentRefreshInterval);
+			currentRefreshInterval = null;
+		}
+		currentLoadSchedules = null;
+
+		const displayName = getDisplayLineName(line);
+		const props = line.properties || {};
+		const operatorLabel =
+			props.exploitant ||
+			props.operatorname ||
+			props.reseau ||
+			(props.data_source === 'sncf' ? 'SNCF Réseau' : 'Île-de-France Mobilités');
+		const stopCount = line.stops?.length || 0;
+
+		const contentDiv = document.createElement('div');
+		contentDiv.className = 'schedule-info-window min-w-[240px] max-w-[340px] rounded-xl bg-slate-50/95 p-2.5 text-slate-800 m-1';
+
+		// Header affiché dans .gm-style-iw-ch (à gauche du bouton de fermeture)
+		const headerDiv = document.createElement('div');
+		headerDiv.className = 'flex items-center gap-2.5 mb-2 ml-4';
+
+		if (line.imageUrl) {
+			const img = document.createElement('img');
+			img.src = line.imageUrl;
+			img.alt = displayName;
+			img.className = 'w-8 h-8 object-contain shrink-0 my-auto';
+			img.onerror = function() {
+				this.style.display = 'none';
+			};
+			headerDiv.appendChild(img);
+		} else {
+			const swatch = document.createElement('span');
+			swatch.className = 'w-5 h-5 rounded-md shrink-0 border border-slate-300 shadow-xs my-auto';
+			swatch.style.backgroundColor = line.routeColor || '#3B82F6';
+			headerDiv.appendChild(swatch);
+		}
+
+		const titleBlock = document.createElement('div');
+		titleBlock.className = 'min-w-0 flex-1';
+
+		const titleRow = document.createElement('div');
+		titleRow.className = 'flex items-center gap-2 flex-wrap';
+
+		const title = document.createElement('h4');
+		title.className = 'text-sm font-semibold text-slate-900 m-0';
+		title.textContent = displayName;
+		titleRow.appendChild(title);
+
+		const badge = document.createElement('span');
+		badge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700';
+		badge.textContent = line.routeType || 'Transport';
+		titleRow.appendChild(badge);
+		titleBlock.appendChild(titleRow);
+
+		const metaLine = document.createElement('p');
+		metaLine.className = 'text-[11px] text-slate-500 mt-0.5 mb-0';
+		metaLine.textContent = stopCount > 0 ? `${operatorLabel} • ${stopCount} arrêts` : operatorLabel;
+		titleBlock.appendChild(metaLine);
+
+		headerDiv.appendChild(titleBlock);
+
+		const actionsRow = document.createElement('div');
+		actionsRow.className = 'flex items-center gap-2';
+
+		const centerBtn = document.createElement('button');
+		centerBtn.type = 'button';
+		centerBtn.className = 'flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-700 transition-colors cursor-pointer';
+		centerBtn.textContent = 'Centrer sur la ligne';
+		centerBtn.addEventListener('click', () => {
+			focusLineOnMap(line.routeId, false);
+		});
+		actionsRow.appendChild(centerBtn);
+
+		const isolateBtn = document.createElement('button');
+		isolateBtn.type = 'button';
+		isolateBtn.className = 'flex-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500 transition-colors cursor-pointer';
+
+		const isLineIsolated = () => {
+			const visible = Object.values(window.filterPanelData?.allLines || {}).filter((l) => l.visible);
+			return visible.length === 1 && visible[0].routeId === line.routeId;
+		};
+		const syncIsolateBtn = () => {
+			if (isLineIsolated()) {
+				isolateBtn.textContent = 'Tout afficher';
+				isolateBtn.dataset.mode = 'show-all';
+			} else {
+				isolateBtn.textContent = 'Isoler cette ligne';
+				isolateBtn.dataset.mode = 'isolate';
+			}
+		};
+		syncIsolateBtn();
+
+		isolateBtn.addEventListener('click', () => {
+			if (isolateBtn.dataset.mode === 'show-all') {
+				window.showAllLines?.();
+			} else {
+				window.isolateLine?.(line.routeId);
+			}
+			syncIsolateBtn();
+		});
+		actionsRow.appendChild(isolateBtn);
+		contentDiv.appendChild(actionsRow);
+
+		const infoWindow = new google.maps.InfoWindow({
+			content: contentDiv,
+			headerContent: headerDiv,
+			position: latLng,
+			zIndex: 10000
 		});
 
-		// Ajouter info-bulle au clic
-			polyline.addListener('click', (event) => {
-			// Fermer l'infoWindow précédente si elle existe
-			if (currentInfoWindow) {
-				currentInfoWindow.close();
-			}
-			
-			// Arrêter l'actualisation précédente si elle existe
-			if (currentRefreshInterval) {
-				clearInterval(currentRefreshInterval);
-				currentRefreshInterval = null;
-			}
-			currentLoadSchedules = null;
-			
-			const routeType = getRouteTypeName(properties.route_type);
-			
-			// Créer le conteneur avec Tailwind CSS
-			const contentDiv = document.createElement('div');
-			contentDiv.className = 'p-2.5 pt-0 min-w-[200px]';
-			
-			const title = document.createElement('h3');
-			title.className = 'mb-2 text-base font-semibold';
-			title.textContent = name;
-			contentDiv.appendChild(title);
-			
-			if (routeType) {
-				const typeP = document.createElement('p');
-				typeP.className = 'my-1 text-[13px] text-gray-600';
-				typeP.textContent = `Type: ${routeType}`;
-				contentDiv.appendChild(typeP);
-			}
-			
-			if (properties.route_id) {
-				const idP = document.createElement('p');
-				idP.className = 'my-1 text-xs text-gray-400';
-				idP.textContent = `ID: ${properties.route_id}`;
-				contentDiv.appendChild(idP);
-			}
-			
-			if (properties.operatorname) {
-				const operatorP = document.createElement('p');
-				operatorP.className = 'my-1 text-xs text-gray-300';
-				operatorP.textContent = `Opérateur: ${properties.operatorname}`;
-				contentDiv.appendChild(operatorP);
-			}
-			
-			const infoWindow = new google.maps.InfoWindow({
-				content: contentDiv,
-				position: event.latLng,
-				zIndex: 10000
-			});
-			
-			// Stocker l'infoWindow actuelle
-			currentInfoWindow = infoWindow;
-			infoWindow.open(map);
-			
-			// Nettoyer la référence quand fermée manuellement
-			google.maps.event.addListener(infoWindow, 'closeclick', () => {
-				currentInfoWindow = null;
-			});
-		});
+		currentInfoWindow = infoWindow;
+		currentInfoWindowKind = 'line';
+		infoWindow.open(map);
 
-		return polyline;
+		google.maps.event.addListener(infoWindow, 'closeclick', () => {
+			currentInfoWindow = null;
+			currentInfoWindowKind = null;
+			if (window.transitRenderer) {
+				window.transitRenderer.setSelectedLine(null);
+			}
+		});
 	}
 
 	// Fonction pour obtenir le nom du type de transport
