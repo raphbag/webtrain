@@ -1,1196 +1,1394 @@
 ---
-import FilterPanel from '../components/FilterPanel.astro';
-import Layout from '../layouts/Layout.astro';
-const googleMapsApiKey = import.meta.env.PUBLIC_GOOGLE_MAPS_API_KEY;
+import FilterPanel from "../components/FilterPanel.astro";
+import Layout from "../layouts/Layout.astro";
+import { env } from "cloudflare:workers";
+const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 ---
 
 <script>
-	// Chargement dynamique pour alléger le parsing initial
-	if (typeof window !== 'undefined') {
-		// @ts-ignore
-		window.getStopMonitoring = () => import('../scripts/stopMonitoring');
-		// @ts-ignore
-		window.getTransitLineRenderer = () => import('../scripts/transitLineRenderer');
-	}
+  // Chargement dynamique pour alléger le parsing initial
+  if (typeof window !== "undefined") {
+    // @ts-ignore
+    window.getStopMonitoring = () => import("../scripts/stopMonitoring");
+    // @ts-ignore
+    window.getTransitLineRenderer = () =>
+      import("../scripts/transitLineRenderer");
+  }
 </script>
 
 <Layout title="Webtrain - Visualisation des lignes de transport">
-	<div id="map" class="h-screen w-full z-0 bg-[#242f3e]"></div>
+  <div id="map" class="h-screen w-full z-0 bg-[#242f3e]"></div>
 
-	<div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+  <div
+    id="toast-container"
+    class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"
+  ></div>
 
-	<FilterPanel />
+  <FilterPanel />
 </Layout>
 
 <script is:inline define:vars={{ googleMapsApiKey }}>
-	(g=>{var h,a,k,p="The Google Maps JavaScript API",c="google",l="importLibrary",q="__ib__",m=document,b=window;b=b[c]||(b[c]={});var d=b.maps||(b.maps={}),r=new Set,e=new URLSearchParams,u=()=>h||(h=new Promise(async(f,n)=>{await (a=m.createElement("script"));e.set("libraries",[...r]+"");for(k in g)e.set(k.replace(/[A-Z]/g,t=>"_"+t[0].toLowerCase()),g[k]);e.set("callback",c+".maps."+q);a.src=`https://maps.${c}apis.com/maps/api/js?`+e;d[q]=f;a.onerror=()=>h=n(Error(p+" could not load."));a.nonce=m.querySelector("script[nonce]")?.nonce||"";m.head.append(a)}));d[l]?console.warn(p+" only loads once. Ignoring:",g):d[l]=(f,...n)=>r.add(f)&&u().then(()=>d[l](f,...n))})  ({
-		key: googleMapsApiKey,
-		v: "weekly"
-	});
-	
-	// Configuration
-	const REFRESH_INTERVAL_MS = 30000; // Intervalle d'actualisation en millisecondes
-	const TRIP_STATUS_INTERVAL_MS = 120000; // Intervalle de vérification des arrêts supprimés/ajoutés (IDFM)
-	const MIN_ZOOM_FOR_STOPS = 14; // Zoom minimum pour afficher les arrêts (13 = vue région, 15 = très zoomé)
-	const LONG_DISTANCE_FAMILIES = new Set(['TER', 'Intercités', 'TGV', 'Grandes lignes']);
-	
-	let map;
+  ((g) => {
+    var h,
+      a,
+      k,
+      p = "The Google Maps JavaScript API",
+      c = "google",
+      l = "importLibrary",
+      q = "__ib__",
+      m = document,
+      b = window;
+    b = b[c] || (b[c] = {});
+    var d = b.maps || (b.maps = {}),
+      r = new Set(),
+      e = new URLSearchParams(),
+      u = () =>
+        h ||
+        (h = new Promise(async (f, n) => {
+          await (a = m.createElement("script"));
+          e.set("libraries", [...r] + "");
+          for (k in g)
+            e.set(
+              k.replace(/[A-Z]/g, (t) => "_" + t[0].toLowerCase()),
+              g[k],
+            );
+          e.set("callback", c + ".maps." + q);
+          a.src = `https://maps.${c}apis.com/maps/api/js?` + e;
+          d[q] = f;
+          a.onerror = () => (h = n(Error(p + " could not load.")));
+          a.nonce = m.querySelector("script[nonce]")?.nonce || "";
+          m.head.append(a);
+        }));
+    d[l]
+      ? console.warn(p + " only loads once. Ignoring:", g)
+      : (d[l] = (f, ...n) => r.add(f) && u().then(() => d[l](f, ...n)));
+  })({
+    key: googleMapsApiKey,
+    v: "weekly",
+  });
 
-	let currentInfoWindow = null; // InfoWindow actuellement ouverte
-	let currentInfoWindowKind = null; // 'line' | 'stop' | null
-	let currentRefreshInterval = null; // Intervalle d'actualisation actuel
-	let currentLoadSchedules = null; // Fonction de chargement actuelle
-	let markerPositionMap = new Map(); // Map pour suivre les positions
-	let lineImages = {}; // Stocker les images des lignes
+  // Configuration
+  const REFRESH_INTERVAL_MS = 30000; // Intervalle d'actualisation en millisecondes
+  const TRIP_STATUS_INTERVAL_MS = 120000; // Intervalle de vérification des arrêts supprimés/ajoutés (IDFM)
+  const MIN_ZOOM_FOR_STOPS = 14; // Zoom minimum pour afficher les arrêts (13 = vue région, 15 = très zoomé)
+  const LONG_DISTANCE_FAMILIES = new Set([
+    "TER",
+    "Intercités",
+    "TGV",
+    "Grandes lignes",
+  ]);
 
-	// Gestion des Toasts
-	function showToast(message, type = 'error') {
-		const container = document.getElementById('toast-container');
-		if (!container) return;
-		
-		const toast = document.createElement('div');
-		const bgColor = type === 'error' ? 'bg-red-500' : 'bg-emerald-500';
-		toast.className = `${bgColor} text-white px-4 py-3 rounded-lg shadow-lg text-sm font-medium transition-all duration-300 transform translate-y-full opacity-0 flex items-center gap-2 pointer-events-auto`;
-		
-		const icon = type === 'error' ? '⚠️' : '✅';
-		toast.innerHTML = `<span>${icon}</span> <span>${message}</span>`;
-		
-		container.appendChild(toast);
-		
-		// Animation d'entrée
-		requestAnimationFrame(() => {
-			toast.classList.remove('translate-y-full', 'opacity-0');
-		});
-		
-		// Suppression après 4 secondes
-		setTimeout(() => {
-			toast.classList.add('translate-y-full', 'opacity-0');
-			setTimeout(() => toast.remove(), 300);
-		}, 4000);
-	}
-	window.showToast = showToast;
+  let map;
 
-	// Gestion de la visibilité de la page pour optimiser le polling
-	document.addEventListener('visibilitychange', () => {
-		if (document.hidden) {
-			if (currentRefreshInterval) {
-				clearInterval(currentRefreshInterval);
-				currentRefreshInterval = null;
-				console.log('⏸️ Polling en pause (onglet masqué)');
-			}
-		} else {
-			if (currentInfoWindow && currentLoadSchedules) {
-				console.log('▶️ Reprise du polling');
-				currentLoadSchedules();
-				currentRefreshInterval = setInterval(currentLoadSchedules, REFRESH_INTERVAL_MS);
-			}
-		}
-	});
+  let currentInfoWindow = null; // InfoWindow actuellement ouverte
+  let currentInfoWindowKind = null; // 'line' | 'stop' | null
+  let currentRefreshInterval = null; // Intervalle d'actualisation actuel
+  let currentLoadSchedules = null; // Fonction de chargement actuelle
+  let markerPositionMap = new Map(); // Map pour suivre les positions
+  let lineImages = {}; // Stocker les images des lignes
 
-	function toFilterCategory(category) {
-		return LONG_DISTANCE_FAMILIES.has(category) ? 'Grandes lignes' : category;
-	}
+  // Gestion des Toasts
+  function showToast(message, type = "error") {
+    const container = document.getElementById("toast-container");
+    if (!container) return;
 
-	function getDisplayLineName(line) {
-		return LONG_DISTANCE_FAMILIES.has(line.routeType) ? 'Grandes lignes' : line.routeName;
-	}
+    const toast = document.createElement("div");
+    const bgColor = type === "error" ? "bg-red-500" : "bg-emerald-500";
+    toast.className = `${bgColor} text-white px-4 py-3 rounded-lg shadow-lg text-sm font-medium transition-all duration-300 transform translate-y-full opacity-0 flex items-center gap-2 pointer-events-auto`;
 
-	// Lancer toutes les requêtes en parallèle dès le début, hors de initMap pour gagner du temps
-	const globalLinesPromises = Promise.all([
-		fetch('/api/idfm/lignes.json').then(r => r.ok ? r.json() : { features: [] }),
-		fetch('/api/sncf/lignes.json').then(r => r.ok ? r.json() : { features: [] })
-	]);
-	const globalStopsPromises = Promise.all([
-		fetch('/api/idfm/gares.json').then(r => r.ok ? r.json() : { features: [] }),
-		fetch('/api/sncf/gares.json').then(r => r.ok ? r.json() : { features: [] })
-	]);
+    const icon = type === "error" ? "⚠️" : "✅";
+    toast.innerHTML = `<span>${icon}</span> <span>${message}</span>`;
 
-	async function initMap() {
-		// Coordonnées de Paris
-		const position = { lat: 48.852969, lng: 2.349903 };
+    container.appendChild(toast);
 
-		// Charger les bibliothèques Maps, Marker et le moteur WebGL deck.gl en parallèle
-		const rendererModulePromise = window.getTransitLineRenderer
-			? window.getTransitLineRenderer()
-			: Promise.resolve(null);
+    // Animation d'entrée
+    requestAnimationFrame(() => {
+      toast.classList.remove("translate-y-full", "opacity-0");
+    });
 
-		const [
-			{ Map },
-			{ AdvancedMarkerElement, PinElement },
-			{ ColorScheme },
-			rendererModule
-		] = await Promise.all([
-			google.maps.importLibrary("maps"),
-			google.maps.importLibrary("marker"),
-			google.maps.importLibrary("core"),
-			rendererModulePromise
-		]);
-		
+    // Suppression après 4 secondes
+    setTimeout(() => {
+      toast.classList.add("translate-y-full", "opacity-0");
+      setTimeout(() => toast.remove(), 300);
+    }, 4000);
+  }
+  window.showToast = showToast;
 
-		// Créer la carte en 3D
-		map = new Map(document.getElementById("map"), {
-			zoom: 13,
-			center: position,
-			mapId: "768ca61f157a15a0673bb1ed",
-			mapTypeId: 'terrain',
-			renderingType: 'VECTOR',
-			disableDefaultUI: true,
-			zoomControl: true,
-			gestureHandling: 'greedy',
-			streetViewControl: true,
-			mapTypeControl: true,
-			tiltInteractionEnabled: true,
-			colorScheme: ColorScheme.DARK,
-			mapTypeControlOptions: {
-				position: google.maps.ControlPosition.RIGHT_BOTTOM,
-				mapTypeIds: ['terrain', 'satellite']
-			},
-		});
+  // Gestion de la visibilité de la page pour optimiser le polling
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (currentRefreshInterval) {
+        clearInterval(currentRefreshInterval);
+        currentRefreshInterval = null;
+        console.log("⏸️ Polling en pause (onglet masqué)");
+      }
+    } else {
+      if (currentInfoWindow && currentLoadSchedules) {
+        console.log("▶️ Reprise du polling");
+        currentLoadSchedules();
+        currentRefreshInterval = setInterval(
+          currentLoadSchedules,
+          REFRESH_INTERVAL_MS,
+        );
+      }
+    }
+  });
 
-		// Gérer les changements de taille d'écran
-		window.addEventListener('resize', () => {
-			map.setOptions({
-				mapTypeControlOptions: {
-					position: google.maps.ControlPosition.RIGHT_BOTTOM,
-					mapTypeIds: ['terrain', 'satellite']
-				}
-			});
-		});
-		
-		// Stocker les classes pour utilisation ultérieure
-		window.markerLibrary = { AdvancedMarkerElement, PinElement };
+  function toFilterCategory(category) {
+    return LONG_DISTANCE_FAMILIES.has(category) ? "Grandes lignes" : category;
+  }
 
-		let transitRenderer = null;
-		if (rendererModule && rendererModule.TransitLineRenderer) {
-			transitRenderer = new rendererModule.TransitLineRenderer({
-				map,
-				onLineClick: (routeId, coordinate) => {
-					const line = window.filterPanelData?.allLines?.[routeId];
-					if (!line) return;
-					transitRenderer.setSelectedLine(routeId);
-					openLineInfoWindow(line, { lat: coordinate[1], lng: coordinate[0] });
-				},
-				onClearSelection: () => {
-					if (currentInfoWindow && currentInfoWindowKind === 'line') {
-						currentInfoWindow.close();
-						currentInfoWindow = null;
-						currentInfoWindowKind = null;
-					}
-				}
-			});
-		}
-		window.transitRenderer = transitRenderer;
+  function getDisplayLineName(line) {
+    return LONG_DISTANCE_FAMILIES.has(line.routeType)
+      ? "Grandes lignes"
+      : line.routeName;
+  }
 
-		// Initialiser le stockage global pour le filtre
-		window.filterPanelData = {
-			allLines: {},
-			categories: {},
-			map: map,
-			allStops: {},
-			renderer: transitRenderer
-		};
-		
-		// Afficher les arrêts uniquement si très zoomé et dans la zone visible
-		map.addListener('idle', () => {
-			updateStopsVisibility();
-		});
+  // Lancer toutes les requêtes en parallèle dès le début, hors de initMap pour gagner du temps
+  const globalLinesPromises = Promise.all([
+    fetch("/api/idfm/lignes.json").then((r) =>
+      r.ok ? r.json() : { features: [] },
+    ),
+    fetch("/api/sncf/lignes.json").then((r) =>
+      r.ok ? r.json() : { features: [] },
+    ),
+  ]);
+  const globalStopsPromises = Promise.all([
+    fetch("/api/idfm/gares.json").then((r) =>
+      r.ok ? r.json() : { features: [] },
+    ),
+    fetch("/api/sncf/gares.json").then((r) =>
+      r.ok ? r.json() : { features: [] },
+    ),
+  ]);
 
-		// Charger automatiquement les lignes de transport
-		loadTransitLines();
-	}
+  async function initMap() {
+    // Coordonnées de Paris
+    const position = { lat: 48.852969, lng: 2.349903 };
 
-	async function loadTransitLines() {
-		console.log('🚀 Chargement automatique des lignes de transport...');
-		
-		try {
-			// Réinitialiser les données
-			window.filterPanelData.allLines = {};
-			window.filterPanelData.categories = {};
-			window.filterPanelData.allStops = {};
-			markerPositionMap.clear();
-			let drawn = 0;
-			let segmentSeq = 0;
-			const rawSegments = [];
-			const bounds = new google.maps.LatLngBounds();
-			
-			// Utiliser les requêtes lancées globalement
-			console.log('📡 Attente du chargement parallèle des réseaux et gares...');
-			
-			// Attendre d'abord les lignes
-			const [idfmFerreData, sncfFerreData] = await globalLinesPromises;
-			
-			const ferreFeatures = [...(idfmFerreData.features || []), ...(sncfFerreData.features || [])];
-			
-			if (ferreFeatures.length > 0) {
-				console.log(`📍 ${ferreFeatures.length} segments de lignes ferrées à traiter`);
-				
-				let startTime = performance.now();
-				
-				for (const feature of ferreFeatures) {
-					if (feature.geometry && feature.properties) {
-						const routeName = feature.properties.name || feature.properties.res_com || feature.properties.indice_lig || 'Ligne';
-						const routeColor = feature.properties.color ? 
-						                  `#${feature.properties.color}` :
-						                  feature.properties.colourweb_hexa ? 
-						                  `#${feature.properties.colourweb_hexa}` : 
-						                  '#FF0000';
-						const isSncf = feature.properties.type === 'sncf' || feature.properties.data_source === 'sncf';
-						const mode = isSncf ? 'Grandes lignes' : feature.properties.mode || '';
-						const reseau = feature.properties.reseau || '';
-						
-						// Déterminer la catégorie selon le mode et le réseau
-						let category = 'Autre';
-						
-						// Ordre de priorité pour la classification
-						if (feature.properties.metro === 1 || mode === 'METRO') {
-							category = 'Métro';
-						} else if (feature.properties.tramway === 1 || mode === 'TRAMWAY') {
-							category = 'Tram';
-						} else if (mode === 'Grandes lignes' || mode === 'INTERCITES' || mode === 'TGV' || mode === 'TER') {
-							category = 'Grandes lignes';
-						} else if (feature.properties.rer === 1 || (reseau.startsWith('RER') && mode !== 'TER')) {
-							category = 'RER';
-						} else if (mode === 'TRAIN' || feature.properties.train === 1) {
-							if (routeName.match(/TRAIN [HJKLNPRUV]$/)) {
-								category = 'Transilien';
-							} else {
-								category = 'Grandes lignes';
-							}
-						}
-						
-						const uniqueKey = `${category}_${routeName}`;
-						
-						if (feature.properties.type === 'sncf') {
-							feature.properties.data_source = 'sncf';
-							if (!feature.properties.idrefligc) {
-								feature.properties.idrefligc = feature.properties.id;
-							}
-						}
-						
-						const routeId = feature.properties.idrefligc || feature.properties.idrefliga;
-						const lineId = routeId?.replace('IDFM:', '') || '';
-						
-						let lineImageUrl = lineImages[routeId] || lineImages[lineId];
-						
-						if (!lineImageUrl && feature.properties.picto_final) {
-							const pictoPath = feature.properties.picto_final;
-							lineImageUrl = pictoPath.startsWith('http') 
-								? pictoPath 
-								: `https://data.iledefrance-mobilites.fr${pictoPath}`;
-						}
-						
-						const featureBounds = { north: -90, south: 90, east: -180, west: 180 };
-						const paths = extractLinePaths(feature.geometry, featureBounds, bounds);
-						
-						if (paths.length === 0) continue;
+    // Charger les bibliothèques Maps, Marker et le moteur WebGL deck.gl en parallèle
+    const rendererModulePromise = window.getTransitLineRenderer
+      ? window.getTransitLineRenderer()
+      : Promise.resolve(null);
 
-						for (const path of paths) {
-							rawSegments.push({
-								id: `${uniqueKey}__${segmentSeq++}`,
-								routeId: uniqueKey,
-								routeName,
-								routeType: category,
-								routeColorHex: routeColor,
-								path,
-								isSncf,
-								properties: feature.properties
-							});
-						}
-						
-						if (window.filterPanelData.allLines[uniqueKey]) {
-							const existingLine = window.filterPanelData.allLines[uniqueKey];
-							existingLine.segmentCount = (existingLine.segmentCount || 0) + paths.length;
-							existingLine.bounds = mergeLineBounds(existingLine.bounds, featureBounds);
-							if (!existingLine.originalRouteId && routeId) {
-								existingLine.originalRouteId = routeId;
-							}
-							if (!existingLine.imageUrl && lineImageUrl) {
-								existingLine.imageUrl = lineImageUrl;
-							}
-						} else {
-							window.filterPanelData.allLines[uniqueKey] = {
-								routeId: uniqueKey,
-								routeName,
-								routeColor,
-								routeType: category,
-								properties: feature.properties,
-								polylines: [],
-								bounds: featureBounds,
-								segmentCount: paths.length,
-								visible: true,
-								imageUrl: lineImageUrl,
-								originalRouteId: routeId
-							};
-							
-							const filterCategory = toFilterCategory(category);
-							if (!window.filterPanelData.categories[filterCategory]) {
-								window.filterPanelData.categories[filterCategory] = [];
-							}
-							window.filterPanelData.categories[filterCategory].push(uniqueKey);
-							drawn++;
-						}
-						
-						// Yield pour ne pas bloquer le thread principal si on prend plus de 16ms
-						if (performance.now() - startTime > 16) {
-							await new Promise(resolve => setTimeout(resolve, 5));
-							startTime = performance.now();
-						}
-					}
-				}
-				
-				console.log(`✅ ${drawn} lignes ferrées traitées (${rawSegments.length} segments GPU)`);
+    const [
+      { Map },
+      { AdvancedMarkerElement, PinElement },
+      { ColorScheme },
+      rendererModule,
+    ] = await Promise.all([
+      google.maps.importLibrary("maps"),
+      google.maps.importLibrary("marker"),
+      google.maps.importLibrary("core"),
+      rendererModulePromise,
+    ]);
 
-				if (window.transitRenderer) {
-					window.transitRenderer.setData(window.filterPanelData.allLines, rawSegments);
-				}
-				
-				// Charger les gares en utilisant les données déjà en cours de fetch
-				console.log('📡 Traitement des gares...');
-				await loadStops(globalStopsPromises);
-				
-				
-				// Créer l'interface de filtres via le composant
-				if (window.buildFilterUI) {
-					window.buildFilterUI();
-				}
-				if (window.showFilterPanel) {
-					window.showFilterPanel();
-				}
-				
-				console.log(`✅ ${drawn} lignes ferrées et arrêts affichés !`);
-			} else {
-				console.warn('Aucune ligne trouvée dans les données');
-			}
-		} catch (error) {
-			console.error('Erreur:', error);
-		}
-	}
+    // Créer la carte en 3D
+    map = new Map(document.getElementById("map"), {
+      zoom: 13,
+      center: position,
+      mapId: "768ca61f157a15a0673bb1ed",
+      mapTypeId: "terrain",
+      renderingType: "VECTOR",
+      disableDefaultUI: true,
+      zoomControl: true,
+      gestureHandling: "greedy",
+      streetViewControl: true,
+      mapTypeControl: true,
+      tiltInteractionEnabled: true,
+      colorScheme: ColorScheme.DARK,
+      mapTypeControlOptions: {
+        position: google.maps.ControlPosition.RIGHT_BOTTOM,
+        mapTypeIds: ["terrain", "satellite"],
+      },
+    });
+
+    // Gérer les changements de taille d'écran
+    window.addEventListener("resize", () => {
+      map.setOptions({
+        mapTypeControlOptions: {
+          position: google.maps.ControlPosition.RIGHT_BOTTOM,
+          mapTypeIds: ["terrain", "satellite"],
+        },
+      });
+    });
+
+    // Stocker les classes pour utilisation ultérieure
+    window.markerLibrary = { AdvancedMarkerElement, PinElement };
+
+    let transitRenderer = null;
+    if (rendererModule && rendererModule.TransitLineRenderer) {
+      transitRenderer = new rendererModule.TransitLineRenderer({
+        map,
+        onLineClick: (routeId, coordinate) => {
+          const line = window.filterPanelData?.allLines?.[routeId];
+          if (!line) return;
+          transitRenderer.setSelectedLine(routeId);
+          openLineInfoWindow(line, { lat: coordinate[1], lng: coordinate[0] });
+        },
+        onClearSelection: () => {
+          if (currentInfoWindow && currentInfoWindowKind === "line") {
+            currentInfoWindow.close();
+            currentInfoWindow = null;
+            currentInfoWindowKind = null;
+          }
+        },
+      });
+    }
+    window.transitRenderer = transitRenderer;
+
+    // Initialiser le stockage global pour le filtre
+    window.filterPanelData = {
+      allLines: {},
+      categories: {},
+      map: map,
+      allStops: {},
+      renderer: transitRenderer,
+    };
+
+    // Afficher les arrêts uniquement si très zoomé et dans la zone visible
+    map.addListener("idle", () => {
+      updateStopsVisibility();
+    });
+
+    // Charger automatiquement les lignes de transport
+    loadTransitLines();
+  }
+
+  async function loadTransitLines() {
+    console.log("🚀 Chargement automatique des lignes de transport...");
+
+    try {
+      // Réinitialiser les données
+      window.filterPanelData.allLines = {};
+      window.filterPanelData.categories = {};
+      window.filterPanelData.allStops = {};
+      markerPositionMap.clear();
+      let drawn = 0;
+      let segmentSeq = 0;
+      const rawSegments = [];
+      const bounds = new google.maps.LatLngBounds();
+
+      // Utiliser les requêtes lancées globalement
+      console.log("📡 Attente du chargement parallèle des réseaux et gares...");
+
+      // Attendre d'abord les lignes
+      const [idfmFerreData, sncfFerreData] = await globalLinesPromises;
+
+      const ferreFeatures = [
+        ...(idfmFerreData.features || []),
+        ...(sncfFerreData.features || []),
+      ];
+
+      if (ferreFeatures.length > 0) {
+        console.log(
+          `📍 ${ferreFeatures.length} segments de lignes ferrées à traiter`,
+        );
+
+        let startTime = performance.now();
+
+        for (const feature of ferreFeatures) {
+          if (feature.geometry && feature.properties) {
+            const routeName =
+              feature.properties.name ||
+              feature.properties.res_com ||
+              feature.properties.indice_lig ||
+              "Ligne";
+            const routeColor = feature.properties.color
+              ? `#${feature.properties.color}`
+              : feature.properties.colourweb_hexa
+                ? `#${feature.properties.colourweb_hexa}`
+                : "#FF0000";
+            const isSncf =
+              feature.properties.type === "sncf" ||
+              feature.properties.data_source === "sncf";
+            const mode = isSncf
+              ? "Grandes lignes"
+              : feature.properties.mode || "";
+            const reseau = feature.properties.reseau || "";
+
+            // Déterminer la catégorie selon le mode et le réseau
+            let category = "Autre";
+
+            // Ordre de priorité pour la classification
+            if (feature.properties.metro === 1 || mode === "METRO") {
+              category = "Métro";
+            } else if (feature.properties.tramway === 1 || mode === "TRAMWAY") {
+              category = "Tram";
+            } else if (
+              mode === "Grandes lignes" ||
+              mode === "INTERCITES" ||
+              mode === "TGV" ||
+              mode === "TER"
+            ) {
+              category = "Grandes lignes";
+            } else if (
+              feature.properties.rer === 1 ||
+              (reseau.startsWith("RER") && mode !== "TER")
+            ) {
+              category = "RER";
+            } else if (mode === "TRAIN" || feature.properties.train === 1) {
+              if (routeName.match(/TRAIN [HJKLNPRUV]$/)) {
+                category = "Transilien";
+              } else {
+                category = "Grandes lignes";
+              }
+            }
+
+            const uniqueKey = `${category}_${routeName}`;
+
+            if (feature.properties.type === "sncf") {
+              feature.properties.data_source = "sncf";
+              if (!feature.properties.idrefligc) {
+                feature.properties.idrefligc = feature.properties.id;
+              }
+            }
+
+            const routeId =
+              feature.properties.idrefligc || feature.properties.idrefliga;
+            const lineId = routeId?.replace("IDFM:", "") || "";
+
+            let lineImageUrl = lineImages[routeId] || lineImages[lineId];
+
+            if (!lineImageUrl && feature.properties.picto_final) {
+              const pictoPath = feature.properties.picto_final;
+              lineImageUrl = pictoPath.startsWith("http")
+                ? pictoPath
+                : `https://data.iledefrance-mobilites.fr${pictoPath}`;
+            }
+
+            const featureBounds = {
+              north: -90,
+              south: 90,
+              east: -180,
+              west: 180,
+            };
+            const paths = extractLinePaths(
+              feature.geometry,
+              featureBounds,
+              bounds,
+            );
+
+            if (paths.length === 0) continue;
+
+            for (const path of paths) {
+              rawSegments.push({
+                id: `${uniqueKey}__${segmentSeq++}`,
+                routeId: uniqueKey,
+                routeName,
+                routeType: category,
+                routeColorHex: routeColor,
+                path,
+                isSncf,
+                properties: feature.properties,
+              });
+            }
+
+            if (window.filterPanelData.allLines[uniqueKey]) {
+              const existingLine = window.filterPanelData.allLines[uniqueKey];
+              existingLine.segmentCount =
+                (existingLine.segmentCount || 0) + paths.length;
+              existingLine.bounds = mergeLineBounds(
+                existingLine.bounds,
+                featureBounds,
+              );
+              if (!existingLine.originalRouteId && routeId) {
+                existingLine.originalRouteId = routeId;
+              }
+              if (!existingLine.imageUrl && lineImageUrl) {
+                existingLine.imageUrl = lineImageUrl;
+              }
+            } else {
+              window.filterPanelData.allLines[uniqueKey] = {
+                routeId: uniqueKey,
+                routeName,
+                routeColor,
+                routeType: category,
+                properties: feature.properties,
+                polylines: [],
+                bounds: featureBounds,
+                segmentCount: paths.length,
+                visible: true,
+                imageUrl: lineImageUrl,
+                originalRouteId: routeId,
+              };
+
+              const filterCategory = toFilterCategory(category);
+              if (!window.filterPanelData.categories[filterCategory]) {
+                window.filterPanelData.categories[filterCategory] = [];
+              }
+              window.filterPanelData.categories[filterCategory].push(uniqueKey);
+              drawn++;
+            }
+
+            // Yield pour ne pas bloquer le thread principal si on prend plus de 16ms
+            if (performance.now() - startTime > 16) {
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              startTime = performance.now();
+            }
+          }
+        }
+
+        console.log(
+          `✅ ${drawn} lignes ferrées traitées (${rawSegments.length} segments GPU)`,
+        );
+
+        if (window.transitRenderer) {
+          window.transitRenderer.setData(
+            window.filterPanelData.allLines,
+            rawSegments,
+          );
+        }
+
+        // Charger les gares en utilisant les données déjà en cours de fetch
+        console.log("📡 Traitement des gares...");
+        await loadStops(globalStopsPromises);
+
+        // Créer l'interface de filtres via le composant
+        if (window.buildFilterUI) {
+          window.buildFilterUI();
+        }
+        if (window.showFilterPanel) {
+          window.showFilterPanel();
+        }
+
+        console.log(`✅ ${drawn} lignes ferrées et arrêts affichés !`);
+      } else {
+        console.warn("Aucune ligne trouvée dans les données");
+      }
+    } catch (error) {
+      console.error("Erreur:", error);
+    }
+  }
 
   async function loadStops(stopsPromises) {
-		try {
-			const [idfmGaresData, sncfGaresData] = await stopsPromises;
-			
-			const garesFeatures = [...(idfmGaresData.features || []), ...(sncfGaresData.features || [])];
-			
-			if (garesFeatures.length > 0) {
-				console.log(`🚉 ${garesFeatures.length} gares à traiter`);
-				let stopsLoaded = 0;
-				let stopsSkipped = 0;
-				
-				// Créer un mapping des lignes par leur ID original
-				const linesByOriginalId = {};
-				Object.values(window.filterPanelData.allLines).forEach(line => {
-					if (line.originalRouteId) {
-						// Ajouter avec l'ID tel quel
-						linesByOriginalId[line.originalRouteId] = line;
-						
-						// Ajouter aussi avec/sans le préfixe IDFM: pour maximiser les chances de match
-						if (line.originalRouteId.startsWith('IDFM:')) {
-							const withoutPrefix = line.originalRouteId.replace('IDFM:', '');
-							linesByOriginalId[withoutPrefix] = line;
-						} else {
-							linesByOriginalId[`IDFM:${line.originalRouteId}`] = line;
-						}
-					}
-				});
-				
-				console.log(`🔗 ${Object.keys(window.filterPanelData.allLines).length} lignes disponibles pour matching (idrefligc des tracés ↔ idrefligc des gares)`);
-				
-				// Tracker les gares déjà ajoutées par nom et ligne
-				const stopsByNameAndLine = new Map();
-				let startTime = performance.now();
-				
-				// Parcourir toutes les gares
-				for (const feature of garesFeatures) {
-					if (feature.geometry && feature.geometry.type === 'Point' && feature.properties) {
-						const properties = feature.properties;
-						const [lng, lat] = feature.geometry.coordinates;
-						
-						// Support the new /api/sncf/gares.json format
-						if (properties.type === 'sncf') {
-							properties.data_source = 'sncf';
-							properties.sncf_line_family = 'Grandes lignes';
-							properties.exploitant = 'SNCF';
-							properties.nom_gares = properties.name;
-							
-							// Identifiant stop_area Navitia + éventuel code UIC fourni par /api/sncf/gares.json
-							const sncfStopAreaId = properties.stop_area_id || properties.id || null;
-							const uicFromId = properties.id && typeof properties.id === 'string' ? properties.id.match(/:SNCF:(\d+)/) : null;
-							const sncfUic = properties.code_uic ? String(properties.code_uic) : (uicFromId ? uicFromId[1] : null);
-							if (sncfUic) {
-								properties.code_uic = sncfUic;
-							}
-							if (sncfStopAreaId || sncfUic) {
-								properties.id_ref_zda = sncfStopAreaId || sncfUic;
-							}
-							
-							// Attribuer la ligne SNCF Grandes Lignes par défaut pour le matching
-							if (!properties.idrefligc) {
-								properties.idrefligc = 'Grandes lignes_Grandes lignes';
-							}
-						}
+    try {
+      const [idfmGaresData, sncfGaresData] = await stopsPromises;
 
-						// Récupérer idrefligc comme LineRef
-						const routeId = properties.idrefligc;
-						if (!routeId) {
-							stopsSkipped++;
-							continue;
-						}
-						
-						let line = linesByOriginalId[routeId] || window.filterPanelData.allLines[routeId];
-						
-						if (!line && routeId.startsWith('IDFM:')) {
-							const routeIdWithoutPrefix = routeId.replace('IDFM:', '');
-							line = linesByOriginalId[routeIdWithoutPrefix];
-						}
-						
-						if (!line && !routeId.startsWith('IDFM:')) {
-							line = linesByOriginalId[`IDFM:${routeId}`];
-						}
+      const garesFeatures = [
+        ...(idfmGaresData.features || []),
+        ...(sncfGaresData.features || []),
+      ];
 
-						if (!line && properties.data_source === 'sncf' && properties.sncf_line_family) {
-							const family = properties.sncf_line_family;
-							const virtualOriginalRouteId = `SNCF:FAMILY:${family}`;
-							const virtualRouteId = `SNCF_${family}`;
-							const virtualColor = family === 'TGV' ? '#8B5CF6' : family === 'Intercités' ? '#2563EB' : '#1D4ED8';
-							const filterCategory = toFilterCategory(family);
+      if (garesFeatures.length > 0) {
+        console.log(`🚉 ${garesFeatures.length} gares à traiter`);
+        let stopsLoaded = 0;
+        let stopsSkipped = 0;
 
-							if (!window.filterPanelData.allLines[virtualRouteId]) {
-								window.filterPanelData.allLines[virtualRouteId] = {
-									routeId: virtualRouteId,
-									routeName: family,
-									routeColor: virtualColor,
-									routeType: family,
-									properties: { data_source: 'sncf', virtual: true },
-									polylines: [],
-									visible: true,
-									originalRouteId: virtualOriginalRouteId
-								};
+        // Créer un mapping des lignes par leur ID original
+        const linesByOriginalId = {};
+        Object.values(window.filterPanelData.allLines).forEach((line) => {
+          if (line.originalRouteId) {
+            // Ajouter avec l'ID tel quel
+            linesByOriginalId[line.originalRouteId] = line;
 
-								if (!window.filterPanelData.categories[filterCategory]) {
-									window.filterPanelData.categories[filterCategory] = [];
-								}
-								window.filterPanelData.categories[filterCategory].push(virtualRouteId);
-							}
+            // Ajouter aussi avec/sans le préfixe IDFM: pour maximiser les chances de match
+            if (line.originalRouteId.startsWith("IDFM:")) {
+              const withoutPrefix = line.originalRouteId.replace("IDFM:", "");
+              linesByOriginalId[withoutPrefix] = line;
+            } else {
+              linesByOriginalId[`IDFM:${line.originalRouteId}`] = line;
+            }
+          }
+        });
 
-							line = window.filterPanelData.allLines[virtualRouteId];
-							linesByOriginalId[virtualOriginalRouteId] = line;
-						}
-						
-						if (!line) {
-							stopsSkipped++;
-							continue;
-						}
-						
-						// Stocker l'image de ligne si disponible
-						if (properties.picto && properties.picto.url && !line.imageUrl) {
-							line.imageUrl = properties.picto.url;
-							lineImages[routeId] = properties.picto.url;
-						}
-						
-						const stopName = properties.nom_gares || properties.nom_iv || 'Gare inconnue';
-						const stopKey = `${line.routeId}|${stopName}`;
-						const stopCodeUic = properties.code_uic ? String(properties.code_uic) : null;
-						const stopCodeUicValues = stopCodeUic
-							? stopCodeUic
-								.split(',')
-								.map((value) => value.trim())
-								.filter((value) => value.length > 0)
-							: [];
-						
-						// Utiliser id_ref_zda comme MonitoringRef avec le préfixe STIF:StopArea:SP:
-						const isSncfSource = properties.data_source === 'sncf';
-						const monitoringRef = properties.id_ref_zda
-							? (isSncfSource ? String(properties.id_ref_zda) : `STIF:StopArea:SP:${properties.id_ref_zda}:`)
-							: null;
-						
-						// Regrouper par gare et fusionner les codes UIC d'un même libellé
-						const existingStop = stopsByNameAndLine.get(stopKey);
-						if (!existingStop) {
-							const stopCodeUics = new Set(stopCodeUicValues);
-							stopsByNameAndLine.set(stopKey, {
-								line,
-								stopName,
-								monitoringRef,
-								stopCodeUic: stopCodeUicValues[0] || null,
-								stopCodeUics,
-								dataSource: properties.data_source || 'idfm',
-								exploitant: properties.exploitant,
-								lat,
-								lng
-							});
-						} else if (stopCodeUicValues.length > 0) {
-							stopCodeUicValues.forEach((value) => existingStop.stopCodeUics.add(value));
-						}
-						
-						// Yield conditionnel
-						if (performance.now() - startTime > 16) {
-							await new Promise(resolve => setTimeout(resolve, 5));
-							startTime = performance.now();
-						}
-					}
-				}
-				
-				// Créer les markers
-				startTime = performance.now();
-    			for (const [, stopData] of stopsByNameAndLine) {
-					const { line, stopName, monitoringRef, stopCodeUic, dataSource, exploitant, lat, lng } = stopData;
-					const mergedStopCodeUic =
-						stopData.stopCodeUics && stopData.stopCodeUics.size > 0
-							? Array.from(stopData.stopCodeUics).join(',')
-							: stopCodeUic;
-					
-					if (!monitoringRef) {
-						stopsSkipped++;
-						continue;
-					}
-					
-					// Calculer la position ajustée pour éviter les superpositions
-					const adjustedPosition = getAdjustedMarkerPosition(
-						parseFloat(lat), 
-						parseFloat(lng), 
-						line.routeId
-					);
-					
-					// Créer le marker
-					const marker = createStopMarker(
-						adjustedPosition,
-						{ 
-							stop_name: stopName, 
-							monitoring_ref: monitoringRef,
-							stop_code_uic: mergedStopCodeUic,
-							data_source: dataSource,
-							exploitant: exploitant,
-							original_lat: lat, 
-							original_lng: lng 
-						},
-						line
-					);
+        console.log(
+          `🔗 ${Object.keys(window.filterPanelData.allLines).length} lignes disponibles pour matching (idrefligc des tracés ↔ idrefligc des gares)`,
+        );
 
-					
-					if (!window.filterPanelData.allStops[line.routeId]) {
-						window.filterPanelData.allStops[line.routeId] = [];
-					}
-					window.filterPanelData.allStops[line.routeId].push(marker);
-					
-					if (!line.stops) {
-						line.stops = [];
-					}
-					line.stops.push(marker);
-					
-					stopsLoaded++;
-					
-					if (performance.now() - startTime > 16) {
-						await new Promise(resolve => setTimeout(resolve, 0));
-						startTime = performance.now();
-					}
-				}
-				
-				console.log(`✅ ${stopsLoaded} gares chargées (${stopsSkipped} ignorées - lignes non trouvées ou sans idrefligc)`);
+        // Tracker les gares déjà ajoutées par nom et ligne
+        const stopsByNameAndLine = new Map();
+        let startTime = performance.now();
 
-				if (window.transitRenderer) {
-					Object.values(window.filterPanelData.allLines).forEach(line => {
-						window.transitRenderer.updateLineMeta(line.routeId, {
-							imageUrl: line.imageUrl,
-							stopCount: line.stops?.length || 0
-						});
-					});
-				}
-				
-				// Afficher initialement selon le zoom
-				updateStopsVisibility();
-			}
-		} catch (error) {
-			console.error('Erreur chargement gares:', error);
-		}
-	}
-	
-	function updateStopsVisibility() {
-		if (!map) return;
-		
-		const currentZoom = map.getZoom();
-		const shouldShowStops = currentZoom >= MIN_ZOOM_FOR_STOPS;
-		
-		if (!shouldShowStops) {
-			// Masquer tous les markers
-			Object.values(window.filterPanelData.allStops || {}).forEach(stops => {
-				stops.forEach(marker => {
-					if (marker.map !== null) marker.map = null;
-				});
-			});
-			return;
-		}
-		
-		// Obtenir les limites visibles de la carte
-		const bounds = map.getBounds();
-		if (!bounds) return;
+        // Parcourir toutes les gares
+        for (const feature of garesFeatures) {
+          if (
+            feature.geometry &&
+            feature.geometry.type === "Point" &&
+            feature.properties
+          ) {
+            const properties = feature.properties;
+            const [lng, lat] = feature.geometry.coordinates;
 
-		// Élargir légèrement les limites pour précharger les marqueurs juste hors de l'écran
-		// Cela évite l'effet de "pop" quand on déplace légèrement la carte
-		const sw = bounds.getSouthWest();
-		const ne = bounds.getNorthEast();
-		const latPad = (ne.lat() - sw.lat()) * 0.2;
-		const lngPad = (ne.lng() - sw.lng()) * 0.2;
-		
-		const paddedBounds = new google.maps.LatLngBounds(
-			new google.maps.LatLng(sw.lat() - latPad, sw.lng() - lngPad),
-			new google.maps.LatLng(ne.lat() + latPad, ne.lng() + lngPad)
-		);
-		
-		// Afficher uniquement les markers visibles des lignes actives
-		Object.entries(window.filterPanelData.allStops || {}).forEach(([routeId, stops]) => {
-			const line = window.filterPanelData.allLines[routeId];
-			const lineVisible = line && line.visible;
-			
-			if (!lineVisible) {
-				// Si la ligne n'est pas visible, on s'assure que ses markers sont masqués
-				stops.forEach(marker => {
-					if (marker.map !== null) marker.map = null;
-				});
-				return;
-			}
-			
-			stops.forEach(marker => {
-				// Afficher uniquement si le marker est dans les limites élargies
-				const isVisible = paddedBounds.contains(marker.position);
-				
-				// Optimisation : ne modifier le DOM que si l'état change
-				if (isVisible && marker.map === null) {
-					marker.map = map;
-				} else if (!isVisible && marker.map !== null) {
-					marker.map = null;
-				}
-			});
-		});
-	}
+            // Support the new /api/sncf/gares.json format
+            if (properties.type === "sncf") {
+              properties.data_source = "sncf";
+              properties.sncf_line_family = "Grandes lignes";
+              properties.exploitant = "SNCF";
+              properties.nom_gares = properties.name;
 
-	// Fonction pour calculer une position ajustée afin d'éviter les superpositions
-	function getAdjustedMarkerPosition(lat, lng, routeId) {
-		const posKey = `${lat.toFixed(6)},${lng.toFixed(6)}`;
-		
-		if (!markerPositionMap.has(posKey)) {
-			markerPositionMap.set(posKey, []);
-		}
-		
-		const markersAtPosition = markerPositionMap.get(posKey);
-		const offsetIndex = markersAtPosition.length;
-		
-		// Stocker l'info pour ce marker
-		markersAtPosition.push(routeId);
-		
-		// Si c'est le premier marker à cette position, pas de décalage
-		if (offsetIndex === 0) {
-			return { lat, lng };
-		}
-		
-		// Calculer un décalage en cercle autour de la position originale
-		// Distance en degrés (très petite pour rester proche)
-		const offsetDistance = 0.0001; // ~11 mètres
-		const angle = (offsetIndex * (2 * Math.PI / 8)); // Répartir en cercle (8 positions max)
-		
-		const adjustedLat = lat + (offsetDistance * Math.cos(angle));
-		const adjustedLng = lng + (offsetDistance * Math.sin(angle));
-		
-		return { lat: adjustedLat, lng: adjustedLng };
-	}
+              // Identifiant stop_area Navitia + éventuel code UIC fourni par /api/sncf/gares.json
+              const sncfStopAreaId =
+                properties.stop_area_id || properties.id || null;
+              const uicFromId =
+                properties.id && typeof properties.id === "string"
+                  ? properties.id.match(/:SNCF:(\d+)/)
+                  : null;
+              const sncfUic = properties.code_uic
+                ? String(properties.code_uic)
+                : uicFromId
+                  ? uicFromId[1]
+                  : null;
+              if (sncfUic) {
+                properties.code_uic = sncfUic;
+              }
+              if (sncfStopAreaId || sncfUic) {
+                properties.id_ref_zda = sncfStopAreaId || sncfUic;
+              }
 
-	function createStopMarker(position, properties, line) {
-		if (!window.markerLibrary) {
-			console.error('markerLibrary not available yet');
-			return null;
-		}
-		
-		const { PinElement, AdvancedMarkerElement } = window.markerLibrary;
-		
-		// Créer un élément pin personnalisé avec la couleur de la ligne
-		const pinElement = new PinElement({
-			background: line.routeColor,
-			borderColor: '#FFFFFF',
-			glyphColor: '#FFFFFF',
-			scale: 0.8
-		});
-  		// Ne pas ajouter à la carte initialement
-		const marker = new AdvancedMarkerElement({
-  			position,
-  			map: null,
-  			title: properties.stop_name || 'Arrêt',
-			content: pinElement,
-  			gmpClickable: true
-  		});
+              // Attribuer la ligne SNCF Grandes Lignes par défaut pour le matching
+              if (!properties.idrefligc) {
+                properties.idrefligc = "Grandes lignes_Grandes lignes";
+              }
+            }
 
-		marker.stopData = {
-			stopName: properties.stop_name || 'Arrêt',
-			lineName: getDisplayLineName(line),
-			lineId: line.routeId
-		};
+            // Récupérer idrefligc comme LineRef
+            const routeId = properties.idrefligc;
+            if (!routeId) {
+              stopsSkipped++;
+              continue;
+            }
 
-		// Info-bulle au clic
-		const openStopInfoWindow = async () => {
-			if (window.transitRenderer) {
-				window.transitRenderer.notifyMarkerClick();
-			}
+            let line =
+              linesByOriginalId[routeId] ||
+              window.filterPanelData.allLines[routeId];
 
-			// Fermer l'infoWindow précédente si elle existe
-			if (currentInfoWindow) {
-				currentInfoWindow.close();
-			}
-			
-			// Arrêter l'actualisation précédente si elle existe
-			if (currentRefreshInterval) {
-				clearInterval(currentRefreshInterval);
-				currentRefreshInterval = null;
-			}
-			
-			// Nettoyer l'état des perturbations déroulées
-			// Cela assure que toutes les perturbations sont fermées par défaut à l'ouverture
-			Object.keys(sessionStorage).forEach(key => {
-				if (key.startsWith('disruption-details-')) {
-					sessionStorage.removeItem(key);
-				}
-			});
-			
-			const monitoringRef = properties.monitoring_ref;
-			
-			// Créer le conteneur avec Tailwind CSS
-			const contentDiv = document.createElement('div');
-			contentDiv.className = 'schedule-info-window min-w-[220px] max-w-[420px] rounded-xl bg-slate-50/95 p-2.5 text-slate-700 m-1';
-			
-			// Header avec logo de ligne et titre
-			const headerDiv = document.createElement('div');
-			headerDiv.className = 'flex items-start gap-2 mb-2 ml-4';
-			
-			// Logo de la ligne (si disponible)
-			if (line.imageUrl) {
-				const lineImage = document.createElement('img');
-				lineImage.src = line.imageUrl;
-				lineImage.alt = line.routeName;
-				lineImage.className = 'w-8 h-8 object-contain shrink-0 my-auto';
-				lineImage.onerror = function() {
-					this.style.display = 'none'; // Cacher si l'image ne charge pas
-				};
-				headerDiv.appendChild(lineImage);
-			}
-			
-			// Conteneur pour titre et info ligne
-			const titleContainer = document.createElement('div');
-			titleContainer.className = 'flex-1';
-			
-			const title = document.createElement('h4');
-			title.className = 'mb-1 text-sm font-semibold';
-			title.textContent = properties.stop_name || 'Gare';
-			titleContainer.appendChild(title);
-			
-			const lineInfo = document.createElement('p');
-			lineInfo.className = 'my-1 text-xs text-slate-700';
-			lineInfo.textContent = `Ligne : ${getDisplayLineName(line)}`;
-			titleContainer.appendChild(lineInfo);
-			
-			headerDiv.appendChild(titleContainer);
-			
-			// Afficher l'exploitant
-			if (properties.exploitant) {
-				const exploitantInfo = document.createElement('p');
-				exploitantInfo.className = 'rounded-md bg-slate-400/5 px-2 py-1 text-[10px] text-slate-500';
-				exploitantInfo.textContent = properties.exploitant;
-				contentDiv.appendChild(exploitantInfo);
-			}
-			
-			const schedulesContainer = document.createElement('div');
-			schedulesContainer.className = 'mt-2';
-			
-			const loadingText = document.createElement('p');
-			loadingText.className = 'rounded-lg border border-slate-200 bg-slate-200/60 px-2.5 py-2 text-[11px] text-slate-500';
-			loadingText.textContent = 'Chargement des horaires...';
-			schedulesContainer.appendChild(loadingText);
-			
-			contentDiv.appendChild(schedulesContainer);
-			
-			const infoWindow = new google.maps.InfoWindow({
-				content: contentDiv,
-				headerContent: headerDiv,
-				position,
-				pixelOffset: new google.maps.Size(0, -20),
-				zIndex: 100
-			});
-			
-			// Stocker l'infoWindow actuelle
-			currentInfoWindow = infoWindow;
-			currentInfoWindowKind = 'stop';
-			infoWindow.open(map);
+            if (!line && routeId.startsWith("IDFM:")) {
+              const routeIdWithoutPrefix = routeId.replace("IDFM:", "");
+              line = linesByOriginalId[routeIdWithoutPrefix];
+            }
 
-			if (window.transitRenderer && line?.routeId) {
-				window.transitRenderer.setSelectedLine(line.routeId);
-			}
-			
-			// Fonction pour charger les horaires et perturbations
-			let previousSchedules = [];
-			let lastTripStatusCheck = 0;
-			const loadSchedules = async () => {
-				const lineSource = line.properties?.data_source === 'sncf' ? 'sncf' : 'idfm';
-				if (monitoringRef && line.originalRouteId) {
-					try {
-						// Pour Métro et Tram : utiliser line_reports (pas de stop_point)
-						// Pour RER, TER, Transilien : utiliser disruptions avec stop_point
-						const useStopPoint = line.routeType !== 'Métro' && line.routeType !== 'Tram';
-						const idRefZdA = lineSource === 'idfm' && useStopPoint ? monitoringRef.split(':')[3] : null;
-						
-						// Charger dynamiquement le module pour exécuter les requêtes
-						const { fetchStopSchedules, fetchLineDisruptions, generateSchedulesElement, refreshTripStatuses, carryOverTripStatus } = await window.getStopMonitoring();
-						
-						// Charger horaires et perturbations en parallèle
-						const [allSchedules, disruptions] = await Promise.all([
-							fetchStopSchedules(
-								monitoringRef,
-								line.originalRouteId,
-								line.routeType,
-								properties.stop_name || null,
-								line.routeName || null,
-								lineSource,
-								properties.stop_code_uic || null
-							),
-							fetchLineDisruptions(
-								line.originalRouteId,
-								idRefZdA,
-								line.routeType,
-								lineSource,
-								line.routeName || null,
-								properties.stop_code_uic || null,
-								lineSource === 'sncf' ? monitoringRef : null
-							)
-						]);
-						
-						// Vérifier que cette InfoWindow est toujours l'InfoWindow active
-						if (currentInfoWindow !== infoWindow) return;
-						
-						// Ne pas rafraîchir si la vue détaillée du trajet (timeline) est ouverte
-						if (schedulesContainer.querySelector('.journey-timeline-wrapper')) {
-							const timelineWrapper = schedulesContainer.querySelector('.journey-timeline-wrapper');
-							if (timelineWrapper && typeof timelineWrapper.refresh === 'function') {
-								timelineWrapper.refresh();
-							}
-							return;
-						}
-						
-						// Conserver les badges arrêts supprimés/ajoutés connus entre deux rafraîchissements
-						carryOverTripStatus(previousSchedules, allSchedules);
-						previousSchedules = allSchedules;
+            if (!line && !routeId.startsWith("IDFM:")) {
+              line = linesByOriginalId[`IDFM:${routeId}`];
+            }
 
-						const renderSchedules = () => {
-							const schedulesElement = generateSchedulesElement(allSchedules, line.routeType, disruptions);
-							schedulesContainer.innerHTML = '';
-							schedulesContainer.appendChild(schedulesElement);
-						};
-						renderSchedules();
+            if (
+              !line &&
+              properties.data_source === "sncf" &&
+              properties.sncf_line_family
+            ) {
+              const family = properties.sncf_line_family;
+              const virtualOriginalRouteId = `SNCF:FAMILY:${family}`;
+              const virtualRouteId = `SNCF_${family}`;
+              const virtualColor =
+                family === "TGV"
+                  ? "#8B5CF6"
+                  : family === "Intercités"
+                    ? "#2563EB"
+                    : "#1D4ED8";
+              const filterCategory = toFilterCategory(family);
 
-						// IDFM : statuts de trajet chargés en différé puis toutes les 2 min (SNCF les fournit déjà)
-						if (lineSource === 'idfm' && Date.now() - lastTripStatusCheck >= TRIP_STATUS_INTERVAL_MS) {
-							lastTripStatusCheck = Date.now();
-							refreshTripStatuses(allSchedules).then((changed) => {
-								if (
-									changed &&
-									currentInfoWindow === infoWindow &&
-									!schedulesContainer.querySelector('.journey-timeline-wrapper')
-								) {
-									renderSchedules();
-								}
-							});
-						}
-					} catch (error) {
-						console.error('Erreur chargement horaires:', error);
-						if (window.showToast) {
-							window.showToast(lineSource === 'sncf' ? 'Impossible de se connecter au réseau SNCF' : 'Impossible de se connecter au réseau IDFM', 'error');
-						}
-						if (currentInfoWindow !== infoWindow) return;
-						schedulesContainer.innerHTML = '';
-						const errorText = document.createElement('p');
-						errorText.className = 'text-[11px] text-red-500 bg-red-50/50 p-2 rounded';
-						errorText.textContent = 'Connexion interrompue ou service indisponible.';
-						schedulesContainer.appendChild(errorText);
-					}
-				}
-			};
-			
-			// Charger les horaires immédiatement
-			currentLoadSchedules = loadSchedules;
-			loadSchedules();
-			
-			// Actualiser selon l'intervalle configuré
-			currentRefreshInterval = setInterval(loadSchedules, REFRESH_INTERVAL_MS);
-			
-			// Arrêter l'actualisation quand l'info-bulle est fermée
-			google.maps.event.addListener(infoWindow, 'closeclick', () => {
-				if (currentRefreshInterval) {
-					clearInterval(currentRefreshInterval);
-					currentRefreshInterval = null;
-				}
-				currentLoadSchedules = null;
-				currentInfoWindow = null;
-				currentInfoWindowKind = null;
-				if (window.transitRenderer) {
-					window.transitRenderer.setSelectedLine(null);
-				}
-				
-				// Nettoyer l'état des perturbations déroulées pour cette station
-				// Cela permet de remettre toutes les perturbations fermées par défaut à la prochaine ouverture
-				Object.keys(sessionStorage).forEach(key => {
-					if (key.startsWith('disruption-details-')) {
-						sessionStorage.removeItem(key);
-					}
-				});
-				sessionStorage.removeItem('activeSchedulesTab');
-			});
-		};
+              if (!window.filterPanelData.allLines[virtualRouteId]) {
+                window.filterPanelData.allLines[virtualRouteId] = {
+                  routeId: virtualRouteId,
+                  routeName: family,
+                  routeColor: virtualColor,
+                  routeType: family,
+                  properties: { data_source: "sncf", virtual: true },
+                  polylines: [],
+                  visible: true,
+                  originalRouteId: virtualOriginalRouteId,
+                };
 
-		marker.addEventListener('gmp-click', openStopInfoWindow);
-		marker.openInfoWindow = openStopInfoWindow;
+                if (!window.filterPanelData.categories[filterCategory]) {
+                  window.filterPanelData.categories[filterCategory] = [];
+                }
+                window.filterPanelData.categories[filterCategory].push(
+                  virtualRouteId,
+                );
+              }
 
-		return marker;
-	}
+              line = window.filterPanelData.allLines[virtualRouteId];
+              linesByOriginalId[virtualOriginalRouteId] = line;
+            }
 
-	function sanitizePathCoords(coords, lineBounds, globalBounds) {
-		if (!Array.isArray(coords)) return null;
-		const clean = [];
-		for (const coord of coords) {
-			if (!Array.isArray(coord) || coord.length < 2) continue;
-			const lng = Number(coord[0]);
-			const lat = Number(coord[1]);
-			if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue;
-			clean.push([lng, lat]);
-			if (globalBounds) {
-				globalBounds.extend(new google.maps.LatLng(lat, lng));
-			}
-			if (lineBounds) {
-				if (lat > lineBounds.north) lineBounds.north = lat;
-				if (lat < lineBounds.south) lineBounds.south = lat;
-				if (lng > lineBounds.east) lineBounds.east = lng;
-				if (lng < lineBounds.west) lineBounds.west = lng;
-			}
-		}
-		return clean.length >= 2 ? clean : null;
-	}
+            if (!line) {
+              stopsSkipped++;
+              continue;
+            }
 
-	function extractLinePaths(geometry, lineBounds, globalBounds) {
-		const paths = [];
-		if (!geometry || !geometry.coordinates) return paths;
+            // Stocker l'image de ligne si disponible
+            if (properties.picto && properties.picto.url && !line.imageUrl) {
+              line.imageUrl = properties.picto.url;
+              lineImages[routeId] = properties.picto.url;
+            }
 
-		if (geometry.type === 'LineString') {
-			const path = sanitizePathCoords(geometry.coordinates, lineBounds, globalBounds);
-			if (path) paths.push(path);
-		} else if (geometry.type === 'MultiLineString') {
-			for (const lineString of geometry.coordinates) {
-				const path = sanitizePathCoords(lineString, lineBounds, globalBounds);
-				if (path) paths.push(path);
-			}
-		}
-		return paths;
-	}
+            const stopName =
+              properties.nom_gares || properties.nom_iv || "Gare inconnue";
+            const stopKey = `${line.routeId}|${stopName}`;
+            const stopCodeUic = properties.code_uic
+              ? String(properties.code_uic)
+              : null;
+            const stopCodeUicValues = stopCodeUic
+              ? stopCodeUic
+                  .split(",")
+                  .map((value) => value.trim())
+                  .filter((value) => value.length > 0)
+              : [];
 
-	function mergeLineBounds(a, b) {
-		if (!a) return b;
-		if (!b) return a;
-		return {
-			north: Math.max(a.north, b.north),
-			south: Math.min(a.south, b.south),
-			east: Math.max(a.east, b.east),
-			west: Math.min(a.west, b.west)
-		};
-	}
+            // Utiliser id_ref_zda comme MonitoringRef avec le préfixe STIF:StopArea:SP:
+            const isSncfSource = properties.data_source === "sncf";
+            const monitoringRef = properties.id_ref_zda
+              ? isSncfSource
+                ? String(properties.id_ref_zda)
+                : `STIF:StopArea:SP:${properties.id_ref_zda}:`
+              : null;
 
-	function focusLineOnMap(routeId, lockSelection = true) {
-		const line = window.filterPanelData?.allLines?.[routeId];
-		if (!line) return;
+            // Regrouper par gare et fusionner les codes UIC d'un même libellé
+            const existingStop = stopsByNameAndLine.get(stopKey);
+            if (!existingStop) {
+              const stopCodeUics = new Set(stopCodeUicValues);
+              stopsByNameAndLine.set(stopKey, {
+                line,
+                stopName,
+                monitoringRef,
+                stopCodeUic: stopCodeUicValues[0] || null,
+                stopCodeUics,
+                dataSource: properties.data_source || "idfm",
+                exploitant: properties.exploitant,
+                lat,
+                lng,
+              });
+            } else if (stopCodeUicValues.length > 0) {
+              stopCodeUicValues.forEach((value) =>
+                existingStop.stopCodeUics.add(value),
+              );
+            }
 
-		if (lockSelection && window.transitRenderer) {
-			window.transitRenderer.setSelectedLine(routeId);
-		}
+            // Yield conditionnel
+            if (performance.now() - startTime > 16) {
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              startTime = performance.now();
+            }
+          }
+        }
 
-		const b = line.bounds;
-		if (!map || !b || b.north < b.south || b.east < b.west) return;
+        // Créer les markers
+        startTime = performance.now();
+        for (const [, stopData] of stopsByNameAndLine) {
+          const {
+            line,
+            stopName,
+            monitoringRef,
+            stopCodeUic,
+            dataSource,
+            exploitant,
+            lat,
+            lng,
+          } = stopData;
+          const mergedStopCodeUic =
+            stopData.stopCodeUics && stopData.stopCodeUics.size > 0
+              ? Array.from(stopData.stopCodeUics).join(",")
+              : stopCodeUic;
 
-		const gBounds = new google.maps.LatLngBounds(
-			new google.maps.LatLng(b.south, b.west),
-			new google.maps.LatLng(b.north, b.east)
-		);
+          if (!monitoringRef) {
+            stopsSkipped++;
+            continue;
+          }
 
-		let padding = { top: 88, left: 24, right: 24, bottom: 48 };
-		if (window.innerWidth >= 768) {
-			const panel = document.getElementById('filterPanel');
-			const rect = panel && !panel.classList.contains('hidden') ? panel.getBoundingClientRect() : null;
-			const leftPad = rect && rect.width > 0
-				? Math.min(Math.round(rect.right + 28), Math.round(window.innerWidth * 0.42))
-				: 360;
-			padding = { top: 96, left: leftPad, right: 48, bottom: 48 };
-		}
+          // Calculer la position ajustée pour éviter les superpositions
+          const adjustedPosition = getAdjustedMarkerPosition(
+            parseFloat(lat),
+            parseFloat(lng),
+            line.routeId,
+          );
 
-		map.fitBounds(gBounds, padding);
-	}
-	window.focusLineOnMap = focusLineOnMap;
+          // Créer le marker
+          const marker = createStopMarker(
+            adjustedPosition,
+            {
+              stop_name: stopName,
+              monitoring_ref: monitoringRef,
+              stop_code_uic: mergedStopCodeUic,
+              data_source: dataSource,
+              exploitant: exploitant,
+              original_lat: lat,
+              original_lng: lng,
+            },
+            line,
+          );
 
-	function openLineInfoWindow(line, latLng) {
-		if (!map || !line) return;
+          if (!window.filterPanelData.allStops[line.routeId]) {
+            window.filterPanelData.allStops[line.routeId] = [];
+          }
+          window.filterPanelData.allStops[line.routeId].push(marker);
 
-		if (currentInfoWindow) {
-			currentInfoWindow.close();
-		}
-		if (currentRefreshInterval) {
-			clearInterval(currentRefreshInterval);
-			currentRefreshInterval = null;
-		}
-		currentLoadSchedules = null;
+          if (!line.stops) {
+            line.stops = [];
+          }
+          line.stops.push(marker);
 
-		const displayName = getDisplayLineName(line);
-		const props = line.properties || {};
-		const operatorLabel =
-			props.exploitant ||
-			props.operatorname ||
-			props.reseau ||
-			(props.data_source === 'sncf' ? 'SNCF Réseau' : 'Île-de-France Mobilités');
-		const stopCount = line.stops?.length || 0;
+          stopsLoaded++;
 
-		const contentDiv = document.createElement('div');
-		contentDiv.className = 'schedule-info-window min-w-[240px] max-w-[340px] rounded-xl bg-slate-50/95 p-2.5 text-slate-800 m-1';
+          if (performance.now() - startTime > 16) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            startTime = performance.now();
+          }
+        }
 
-		// Header affiché dans .gm-style-iw-ch (à gauche du bouton de fermeture)
-		const headerDiv = document.createElement('div');
-		headerDiv.className = 'flex items-center gap-2.5 mb-2 ml-4';
+        console.log(
+          `✅ ${stopsLoaded} gares chargées (${stopsSkipped} ignorées - lignes non trouvées ou sans idrefligc)`,
+        );
 
-		if (line.imageUrl) {
-			const img = document.createElement('img');
-			img.src = line.imageUrl;
-			img.alt = displayName;
-			img.className = 'w-8 h-8 object-contain shrink-0 my-auto';
-			img.onerror = function() {
-				this.style.display = 'none';
-			};
-			headerDiv.appendChild(img);
-		} else {
-			const swatch = document.createElement('span');
-			swatch.className = 'w-5 h-5 rounded-md shrink-0 border border-slate-300 shadow-xs my-auto';
-			swatch.style.backgroundColor = line.routeColor || '#3B82F6';
-			headerDiv.appendChild(swatch);
-		}
+        if (window.transitRenderer) {
+          Object.values(window.filterPanelData.allLines).forEach((line) => {
+            window.transitRenderer.updateLineMeta(line.routeId, {
+              imageUrl: line.imageUrl,
+              stopCount: line.stops?.length || 0,
+            });
+          });
+        }
 
-		const titleBlock = document.createElement('div');
-		titleBlock.className = 'min-w-0 flex-1';
+        // Afficher initialement selon le zoom
+        updateStopsVisibility();
+      }
+    } catch (error) {
+      console.error("Erreur chargement gares:", error);
+    }
+  }
 
-		const titleRow = document.createElement('div');
-		titleRow.className = 'flex items-center gap-2 flex-wrap';
+  function updateStopsVisibility() {
+    if (!map) return;
 
-		const title = document.createElement('h4');
-		title.className = 'text-sm font-semibold text-slate-900 m-0';
-		title.textContent = displayName;
-		titleRow.appendChild(title);
+    const currentZoom = map.getZoom();
+    const shouldShowStops = currentZoom >= MIN_ZOOM_FOR_STOPS;
 
-		const badge = document.createElement('span');
-		badge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700';
-		badge.textContent = line.routeType || 'Transport';
-		titleRow.appendChild(badge);
-		titleBlock.appendChild(titleRow);
+    if (!shouldShowStops) {
+      // Masquer tous les markers
+      Object.values(window.filterPanelData.allStops || {}).forEach((stops) => {
+        stops.forEach((marker) => {
+          if (marker.map !== null) marker.map = null;
+        });
+      });
+      return;
+    }
 
-		const metaLine = document.createElement('p');
-		metaLine.className = 'text-[11px] text-slate-500 mt-0.5 mb-0';
-		metaLine.textContent = stopCount > 0 ? `${operatorLabel} • ${stopCount} arrêts` : operatorLabel;
-		titleBlock.appendChild(metaLine);
+    // Obtenir les limites visibles de la carte
+    const bounds = map.getBounds();
+    if (!bounds) return;
 
-		headerDiv.appendChild(titleBlock);
+    // Élargir légèrement les limites pour précharger les marqueurs juste hors de l'écran
+    // Cela évite l'effet de "pop" quand on déplace légèrement la carte
+    const sw = bounds.getSouthWest();
+    const ne = bounds.getNorthEast();
+    const latPad = (ne.lat() - sw.lat()) * 0.2;
+    const lngPad = (ne.lng() - sw.lng()) * 0.2;
 
-		const actionsRow = document.createElement('div');
-		actionsRow.className = 'flex items-center gap-2';
+    const paddedBounds = new google.maps.LatLngBounds(
+      new google.maps.LatLng(sw.lat() - latPad, sw.lng() - lngPad),
+      new google.maps.LatLng(ne.lat() + latPad, ne.lng() + lngPad),
+    );
 
-		const centerBtn = document.createElement('button');
-		centerBtn.type = 'button';
-		centerBtn.className = 'flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-700 transition-colors cursor-pointer';
-		centerBtn.textContent = 'Centrer sur la ligne';
-		centerBtn.addEventListener('click', () => {
-			focusLineOnMap(line.routeId, false);
-		});
-		actionsRow.appendChild(centerBtn);
+    // Afficher uniquement les markers visibles des lignes actives
+    Object.entries(window.filterPanelData.allStops || {}).forEach(
+      ([routeId, stops]) => {
+        const line = window.filterPanelData.allLines[routeId];
+        const lineVisible = line && line.visible;
 
-		const isolateBtn = document.createElement('button');
-		isolateBtn.type = 'button';
-		isolateBtn.className = 'flex-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500 transition-colors cursor-pointer';
+        if (!lineVisible) {
+          // Si la ligne n'est pas visible, on s'assure que ses markers sont masqués
+          stops.forEach((marker) => {
+            if (marker.map !== null) marker.map = null;
+          });
+          return;
+        }
 
-		const isLineIsolated = () => {
-			const visible = Object.values(window.filterPanelData?.allLines || {}).filter((l) => l.visible);
-			return visible.length === 1 && visible[0].routeId === line.routeId;
-		};
-		const syncIsolateBtn = () => {
-			if (isLineIsolated()) {
-				isolateBtn.textContent = 'Tout afficher';
-				isolateBtn.dataset.mode = 'show-all';
-			} else {
-				isolateBtn.textContent = 'Isoler cette ligne';
-				isolateBtn.dataset.mode = 'isolate';
-			}
-		};
-		syncIsolateBtn();
+        stops.forEach((marker) => {
+          // Afficher uniquement si le marker est dans les limites élargies
+          const isVisible = paddedBounds.contains(marker.position);
 
-		isolateBtn.addEventListener('click', () => {
-			if (isolateBtn.dataset.mode === 'show-all') {
-				window.showAllLines?.();
-			} else {
-				window.isolateLine?.(line.routeId);
-			}
-			syncIsolateBtn();
-		});
-		actionsRow.appendChild(isolateBtn);
-		contentDiv.appendChild(actionsRow);
+          // Optimisation : ne modifier le DOM que si l'état change
+          if (isVisible && marker.map === null) {
+            marker.map = map;
+          } else if (!isVisible && marker.map !== null) {
+            marker.map = null;
+          }
+        });
+      },
+    );
+  }
 
-		const infoWindow = new google.maps.InfoWindow({
-			content: contentDiv,
-			headerContent: headerDiv,
-			position: latLng,
-			zIndex: 10000
-		});
+  // Fonction pour calculer une position ajustée afin d'éviter les superpositions
+  function getAdjustedMarkerPosition(lat, lng, routeId) {
+    const posKey = `${lat.toFixed(6)},${lng.toFixed(6)}`;
 
-		currentInfoWindow = infoWindow;
-		currentInfoWindowKind = 'line';
-		infoWindow.open(map);
+    if (!markerPositionMap.has(posKey)) {
+      markerPositionMap.set(posKey, []);
+    }
 
-		google.maps.event.addListener(infoWindow, 'closeclick', () => {
-			currentInfoWindow = null;
-			currentInfoWindowKind = null;
-			if (window.transitRenderer) {
-				window.transitRenderer.setSelectedLine(null);
-			}
-		});
-	}
+    const markersAtPosition = markerPositionMap.get(posKey);
+    const offsetIndex = markersAtPosition.length;
 
-	// Fonction pour obtenir le nom du type de transport
-	function getRouteTypeName(routeType) {
-		const types = {
-			'0': 'Tramway',
-			'1': 'Métro',
-			'2': 'Train',
-			'3': 'Bus',
-			'4': 'Ferry',
-			'5': 'Téléphérique',
-			'6': 'Téléphérique suspendu',
-			'7': 'Funiculaire',
-			'Bus': 'Bus',
-			'Métro': 'Métro',
-			'Train': 'Train',
-			'Tramway': 'Tramway',
-			'RER': 'RER',
-			'VAL': 'VAL',
-			'INTERCITES': 'Intercités',
-			'TGV': 'TGV'
-		};
-		return types[routeType] || routeType || 'Transport';
-	}
+    // Stocker l'info pour ce marker
+    markersAtPosition.push(routeId);
 
-	// Exposer la fonction updateStopsVisibility globalement pour le FilterPanel
-	window.updateStopsVisibility = updateStopsVisibility;
+    // Si c'est le premier marker à cette position, pas de décalage
+    if (offsetIndex === 0) {
+      return { lat, lng };
+    }
 
-	// Différer l'initialisation de la carte pour améliorer le temps de rendu initial (LCP et FCP)
-	if (document.readyState === 'loading') {
-		document.addEventListener('DOMContentLoaded', initMap);
-	} else {
-		// requestIdleCallback permet au thread principal de respirer avant de bloquer sur l'initialisation
-		if ('requestIdleCallback' in window) {
-			window.requestIdleCallback(() => initMap());
-		} else {
-			setTimeout(initMap, 100);
-		}
-	}
+    // Calculer un décalage en cercle autour de la position originale
+    // Distance en degrés (très petite pour rester proche)
+    const offsetDistance = 0.0001; // ~11 mètres
+    const angle = offsetIndex * ((2 * Math.PI) / 8); // Répartir en cercle (8 positions max)
+
+    const adjustedLat = lat + offsetDistance * Math.cos(angle);
+    const adjustedLng = lng + offsetDistance * Math.sin(angle);
+
+    return { lat: adjustedLat, lng: adjustedLng };
+  }
+
+  function createStopMarker(position, properties, line) {
+    if (!window.markerLibrary) {
+      console.error("markerLibrary not available yet");
+      return null;
+    }
+
+    const { PinElement, AdvancedMarkerElement } = window.markerLibrary;
+
+    // Créer un élément pin personnalisé avec la couleur de la ligne
+    const pinElement = new PinElement({
+      background: line.routeColor,
+      borderColor: "#FFFFFF",
+      glyphColor: "#FFFFFF",
+      scale: 0.8,
+    });
+    // Ne pas ajouter à la carte initialement
+    const marker = new AdvancedMarkerElement({
+      position,
+      map: null,
+      title: properties.stop_name || "Arrêt",
+      content: pinElement,
+      gmpClickable: true,
+    });
+
+    marker.stopData = {
+      stopName: properties.stop_name || "Arrêt",
+      lineName: getDisplayLineName(line),
+      lineId: line.routeId,
+    };
+
+    // Info-bulle au clic
+    const openStopInfoWindow = async () => {
+      if (window.transitRenderer) {
+        window.transitRenderer.notifyMarkerClick();
+      }
+
+      // Fermer l'infoWindow précédente si elle existe
+      if (currentInfoWindow) {
+        currentInfoWindow.close();
+      }
+
+      // Arrêter l'actualisation précédente si elle existe
+      if (currentRefreshInterval) {
+        clearInterval(currentRefreshInterval);
+        currentRefreshInterval = null;
+      }
+
+      // Nettoyer l'état des perturbations déroulées
+      // Cela assure que toutes les perturbations sont fermées par défaut à l'ouverture
+      Object.keys(sessionStorage).forEach((key) => {
+        if (key.startsWith("disruption-details-")) {
+          sessionStorage.removeItem(key);
+        }
+      });
+
+      const monitoringRef = properties.monitoring_ref;
+
+      // Créer le conteneur avec Tailwind CSS
+      const contentDiv = document.createElement("div");
+      contentDiv.className =
+        "schedule-info-window min-w-[220px] max-w-[420px] rounded-xl bg-slate-50/95 p-2.5 text-slate-700 m-1";
+
+      // Header avec logo de ligne et titre
+      const headerDiv = document.createElement("div");
+      headerDiv.className = "flex items-start gap-2 mb-2 ml-4";
+
+      // Logo de la ligne (si disponible)
+      if (line.imageUrl) {
+        const lineImage = document.createElement("img");
+        lineImage.src = line.imageUrl;
+        lineImage.alt = line.routeName;
+        lineImage.className = "w-8 h-8 object-contain shrink-0 my-auto";
+        lineImage.onerror = function () {
+          this.style.display = "none"; // Cacher si l'image ne charge pas
+        };
+        headerDiv.appendChild(lineImage);
+      }
+
+      // Conteneur pour titre et info ligne
+      const titleContainer = document.createElement("div");
+      titleContainer.className = "flex-1";
+
+      const title = document.createElement("h4");
+      title.className = "mb-1 text-sm font-semibold";
+      title.textContent = properties.stop_name || "Gare";
+      titleContainer.appendChild(title);
+
+      const lineInfo = document.createElement("p");
+      lineInfo.className = "my-1 text-xs text-slate-700";
+      lineInfo.textContent = `Ligne : ${getDisplayLineName(line)}`;
+      titleContainer.appendChild(lineInfo);
+
+      headerDiv.appendChild(titleContainer);
+
+      // Afficher l'exploitant
+      if (properties.exploitant) {
+        const exploitantInfo = document.createElement("p");
+        exploitantInfo.className =
+          "rounded-md bg-slate-400/5 px-2 py-1 text-[10px] text-slate-500";
+        exploitantInfo.textContent = properties.exploitant;
+        contentDiv.appendChild(exploitantInfo);
+      }
+
+      const schedulesContainer = document.createElement("div");
+      schedulesContainer.className = "mt-2";
+
+      const loadingText = document.createElement("p");
+      loadingText.className =
+        "rounded-lg border border-slate-200 bg-slate-200/60 px-2.5 py-2 text-[11px] text-slate-500";
+      loadingText.textContent = "Chargement des horaires...";
+      schedulesContainer.appendChild(loadingText);
+
+      contentDiv.appendChild(schedulesContainer);
+
+      const infoWindow = new google.maps.InfoWindow({
+        content: contentDiv,
+        headerContent: headerDiv,
+        position,
+        pixelOffset: new google.maps.Size(0, -20),
+        zIndex: 100,
+      });
+
+      // Stocker l'infoWindow actuelle
+      currentInfoWindow = infoWindow;
+      currentInfoWindowKind = "stop";
+      infoWindow.open(map);
+
+      if (window.transitRenderer && line?.routeId) {
+        window.transitRenderer.setSelectedLine(line.routeId);
+      }
+
+      // Fonction pour charger les horaires et perturbations
+      let previousSchedules = [];
+      let lastTripStatusCheck = 0;
+      const loadSchedules = async () => {
+        const lineSource =
+          line.properties?.data_source === "sncf" ? "sncf" : "idfm";
+        if (monitoringRef && line.originalRouteId) {
+          try {
+            // Pour Métro et Tram : utiliser line_reports (pas de stop_point)
+            // Pour RER, TER, Transilien : utiliser disruptions avec stop_point
+            const useStopPoint =
+              line.routeType !== "Métro" && line.routeType !== "Tram";
+            const idRefZdA =
+              lineSource === "idfm" && useStopPoint
+                ? monitoringRef.split(":")[3]
+                : null;
+
+            // Charger dynamiquement le module pour exécuter les requêtes
+            const {
+              fetchStopSchedules,
+              fetchLineDisruptions,
+              generateSchedulesElement,
+              refreshTripStatuses,
+              carryOverTripStatus,
+            } = await window.getStopMonitoring();
+
+            // Charger horaires et perturbations en parallèle
+            const [allSchedules, disruptions] = await Promise.all([
+              fetchStopSchedules(
+                monitoringRef,
+                line.originalRouteId,
+                line.routeType,
+                properties.stop_name || null,
+                line.routeName || null,
+                lineSource,
+                properties.stop_code_uic || null,
+              ),
+              fetchLineDisruptions(
+                line.originalRouteId,
+                idRefZdA,
+                line.routeType,
+                lineSource,
+                line.routeName || null,
+                properties.stop_code_uic || null,
+                lineSource === "sncf" ? monitoringRef : null,
+              ),
+            ]);
+
+            // Vérifier que cette InfoWindow est toujours l'InfoWindow active
+            if (currentInfoWindow !== infoWindow) return;
+
+            // Ne pas rafraîchir si la vue détaillée du trajet (timeline) est ouverte
+            if (schedulesContainer.querySelector(".journey-timeline-wrapper")) {
+              const timelineWrapper = schedulesContainer.querySelector(
+                ".journey-timeline-wrapper",
+              );
+              if (
+                timelineWrapper &&
+                typeof timelineWrapper.refresh === "function"
+              ) {
+                timelineWrapper.refresh();
+              }
+              return;
+            }
+
+            // Conserver les badges arrêts supprimés/ajoutés connus entre deux rafraîchissements
+            carryOverTripStatus(previousSchedules, allSchedules);
+            previousSchedules = allSchedules;
+
+            const renderSchedules = () => {
+              const schedulesElement = generateSchedulesElement(
+                allSchedules,
+                line.routeType,
+                disruptions,
+              );
+              schedulesContainer.innerHTML = "";
+              schedulesContainer.appendChild(schedulesElement);
+            };
+            renderSchedules();
+
+            // IDFM : statuts de trajet chargés en différé puis toutes les 2 min (SNCF les fournit déjà)
+            if (
+              lineSource === "idfm" &&
+              Date.now() - lastTripStatusCheck >= TRIP_STATUS_INTERVAL_MS
+            ) {
+              lastTripStatusCheck = Date.now();
+              refreshTripStatuses(allSchedules).then((changed) => {
+                if (
+                  changed &&
+                  currentInfoWindow === infoWindow &&
+                  !schedulesContainer.querySelector(".journey-timeline-wrapper")
+                ) {
+                  renderSchedules();
+                }
+              });
+            }
+          } catch (error) {
+            console.error("Erreur chargement horaires:", error);
+            if (window.showToast) {
+              window.showToast(
+                lineSource === "sncf"
+                  ? "Impossible de se connecter au réseau SNCF"
+                  : "Impossible de se connecter au réseau IDFM",
+                "error",
+              );
+            }
+            if (currentInfoWindow !== infoWindow) return;
+            schedulesContainer.innerHTML = "";
+            const errorText = document.createElement("p");
+            errorText.className =
+              "text-[11px] text-red-500 bg-red-50/50 p-2 rounded";
+            errorText.textContent =
+              "Connexion interrompue ou service indisponible.";
+            schedulesContainer.appendChild(errorText);
+          }
+        }
+      };
+
+      // Charger les horaires immédiatement
+      currentLoadSchedules = loadSchedules;
+      loadSchedules();
+
+      // Actualiser selon l'intervalle configuré
+      currentRefreshInterval = setInterval(loadSchedules, REFRESH_INTERVAL_MS);
+
+      // Arrêter l'actualisation quand l'info-bulle est fermée
+      google.maps.event.addListener(infoWindow, "closeclick", () => {
+        if (currentRefreshInterval) {
+          clearInterval(currentRefreshInterval);
+          currentRefreshInterval = null;
+        }
+        currentLoadSchedules = null;
+        currentInfoWindow = null;
+        currentInfoWindowKind = null;
+        if (window.transitRenderer) {
+          window.transitRenderer.setSelectedLine(null);
+        }
+
+        // Nettoyer l'état des perturbations déroulées pour cette station
+        // Cela permet de remettre toutes les perturbations fermées par défaut à la prochaine ouverture
+        Object.keys(sessionStorage).forEach((key) => {
+          if (key.startsWith("disruption-details-")) {
+            sessionStorage.removeItem(key);
+          }
+        });
+        sessionStorage.removeItem("activeSchedulesTab");
+      });
+    };
+
+    marker.addEventListener("gmp-click", openStopInfoWindow);
+    marker.openInfoWindow = openStopInfoWindow;
+
+    return marker;
+  }
+
+  function sanitizePathCoords(coords, lineBounds, globalBounds) {
+    if (!Array.isArray(coords)) return null;
+    const clean = [];
+    for (const coord of coords) {
+      if (!Array.isArray(coord) || coord.length < 2) continue;
+      const lng = Number(coord[0]);
+      const lat = Number(coord[1]);
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue;
+      clean.push([lng, lat]);
+      if (globalBounds) {
+        globalBounds.extend(new google.maps.LatLng(lat, lng));
+      }
+      if (lineBounds) {
+        if (lat > lineBounds.north) lineBounds.north = lat;
+        if (lat < lineBounds.south) lineBounds.south = lat;
+        if (lng > lineBounds.east) lineBounds.east = lng;
+        if (lng < lineBounds.west) lineBounds.west = lng;
+      }
+    }
+    return clean.length >= 2 ? clean : null;
+  }
+
+  function extractLinePaths(geometry, lineBounds, globalBounds) {
+    const paths = [];
+    if (!geometry || !geometry.coordinates) return paths;
+
+    if (geometry.type === "LineString") {
+      const path = sanitizePathCoords(
+        geometry.coordinates,
+        lineBounds,
+        globalBounds,
+      );
+      if (path) paths.push(path);
+    } else if (geometry.type === "MultiLineString") {
+      for (const lineString of geometry.coordinates) {
+        const path = sanitizePathCoords(lineString, lineBounds, globalBounds);
+        if (path) paths.push(path);
+      }
+    }
+    return paths;
+  }
+
+  function mergeLineBounds(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    return {
+      north: Math.max(a.north, b.north),
+      south: Math.min(a.south, b.south),
+      east: Math.max(a.east, b.east),
+      west: Math.min(a.west, b.west),
+    };
+  }
+
+  function focusLineOnMap(routeId, lockSelection = true) {
+    const line = window.filterPanelData?.allLines?.[routeId];
+    if (!line) return;
+
+    if (lockSelection && window.transitRenderer) {
+      window.transitRenderer.setSelectedLine(routeId);
+    }
+
+    const b = line.bounds;
+    if (!map || !b || b.north < b.south || b.east < b.west) return;
+
+    const gBounds = new google.maps.LatLngBounds(
+      new google.maps.LatLng(b.south, b.west),
+      new google.maps.LatLng(b.north, b.east),
+    );
+
+    let padding = { top: 88, left: 24, right: 24, bottom: 48 };
+    if (window.innerWidth >= 768) {
+      const panel = document.getElementById("filterPanel");
+      const rect =
+        panel && !panel.classList.contains("hidden")
+          ? panel.getBoundingClientRect()
+          : null;
+      const leftPad =
+        rect && rect.width > 0
+          ? Math.min(
+              Math.round(rect.right + 28),
+              Math.round(window.innerWidth * 0.42),
+            )
+          : 360;
+      padding = { top: 96, left: leftPad, right: 48, bottom: 48 };
+    }
+
+    map.fitBounds(gBounds, padding);
+  }
+  window.focusLineOnMap = focusLineOnMap;
+
+  function openLineInfoWindow(line, latLng) {
+    if (!map || !line) return;
+
+    if (currentInfoWindow) {
+      currentInfoWindow.close();
+    }
+    if (currentRefreshInterval) {
+      clearInterval(currentRefreshInterval);
+      currentRefreshInterval = null;
+    }
+    currentLoadSchedules = null;
+
+    const displayName = getDisplayLineName(line);
+    const props = line.properties || {};
+    const operatorLabel =
+      props.exploitant ||
+      props.operatorname ||
+      props.reseau ||
+      (props.data_source === "sncf"
+        ? "SNCF Réseau"
+        : "Île-de-France Mobilités");
+    const stopCount = line.stops?.length || 0;
+
+    const contentDiv = document.createElement("div");
+    contentDiv.className =
+      "schedule-info-window min-w-[240px] max-w-[340px] rounded-xl bg-slate-50/95 p-2.5 text-slate-800 m-1";
+
+    // Header affiché dans .gm-style-iw-ch (à gauche du bouton de fermeture)
+    const headerDiv = document.createElement("div");
+    headerDiv.className = "flex items-center gap-2.5 mb-2 ml-4";
+
+    if (line.imageUrl) {
+      const img = document.createElement("img");
+      img.src = line.imageUrl;
+      img.alt = displayName;
+      img.className = "w-8 h-8 object-contain shrink-0 my-auto";
+      img.onerror = function () {
+        this.style.display = "none";
+      };
+      headerDiv.appendChild(img);
+    } else {
+      const swatch = document.createElement("span");
+      swatch.className =
+        "w-5 h-5 rounded-md shrink-0 border border-slate-300 shadow-xs my-auto";
+      swatch.style.backgroundColor = line.routeColor || "#3B82F6";
+      headerDiv.appendChild(swatch);
+    }
+
+    const titleBlock = document.createElement("div");
+    titleBlock.className = "min-w-0 flex-1";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "flex items-center gap-2 flex-wrap";
+
+    const title = document.createElement("h4");
+    title.className = "text-sm font-semibold text-slate-900 m-0";
+    title.textContent = displayName;
+    titleRow.appendChild(title);
+
+    const badge = document.createElement("span");
+    badge.className =
+      "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700";
+    badge.textContent = line.routeType || "Transport";
+    titleRow.appendChild(badge);
+    titleBlock.appendChild(titleRow);
+
+    const metaLine = document.createElement("p");
+    metaLine.className = "text-[11px] text-slate-500 mt-0.5 mb-0";
+    metaLine.textContent =
+      stopCount > 0 ? `${operatorLabel} • ${stopCount} arrêts` : operatorLabel;
+    titleBlock.appendChild(metaLine);
+
+    headerDiv.appendChild(titleBlock);
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "flex items-center gap-2";
+
+    const centerBtn = document.createElement("button");
+    centerBtn.type = "button";
+    centerBtn.className =
+      "flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-700 transition-colors cursor-pointer";
+    centerBtn.textContent = "Centrer sur la ligne";
+    centerBtn.addEventListener("click", () => {
+      focusLineOnMap(line.routeId, false);
+    });
+    actionsRow.appendChild(centerBtn);
+
+    const isolateBtn = document.createElement("button");
+    isolateBtn.type = "button";
+    isolateBtn.className =
+      "flex-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500 transition-colors cursor-pointer";
+
+    const isLineIsolated = () => {
+      const visible = Object.values(
+        window.filterPanelData?.allLines || {},
+      ).filter((l) => l.visible);
+      return visible.length === 1 && visible[0].routeId === line.routeId;
+    };
+    const syncIsolateBtn = () => {
+      if (isLineIsolated()) {
+        isolateBtn.textContent = "Tout afficher";
+        isolateBtn.dataset.mode = "show-all";
+      } else {
+        isolateBtn.textContent = "Isoler cette ligne";
+        isolateBtn.dataset.mode = "isolate";
+      }
+    };
+    syncIsolateBtn();
+
+    isolateBtn.addEventListener("click", () => {
+      if (isolateBtn.dataset.mode === "show-all") {
+        window.showAllLines?.();
+      } else {
+        window.isolateLine?.(line.routeId);
+      }
+      syncIsolateBtn();
+    });
+    actionsRow.appendChild(isolateBtn);
+    contentDiv.appendChild(actionsRow);
+
+    const infoWindow = new google.maps.InfoWindow({
+      content: contentDiv,
+      headerContent: headerDiv,
+      position: latLng,
+      zIndex: 10000,
+    });
+
+    currentInfoWindow = infoWindow;
+    currentInfoWindowKind = "line";
+    infoWindow.open(map);
+
+    google.maps.event.addListener(infoWindow, "closeclick", () => {
+      currentInfoWindow = null;
+      currentInfoWindowKind = null;
+      if (window.transitRenderer) {
+        window.transitRenderer.setSelectedLine(null);
+      }
+    });
+  }
+
+  // Fonction pour obtenir le nom du type de transport
+  function getRouteTypeName(routeType) {
+    const types = {
+      0: "Tramway",
+      1: "Métro",
+      2: "Train",
+      3: "Bus",
+      4: "Ferry",
+      5: "Téléphérique",
+      6: "Téléphérique suspendu",
+      7: "Funiculaire",
+      Bus: "Bus",
+      Métro: "Métro",
+      Train: "Train",
+      Tramway: "Tramway",
+      RER: "RER",
+      VAL: "VAL",
+      INTERCITES: "Intercités",
+      TGV: "TGV",
+    };
+    return types[routeType] || routeType || "Transport";
+  }
+
+  // Exposer la fonction updateStopsVisibility globalement pour le FilterPanel
+  window.updateStopsVisibility = updateStopsVisibility;
+
+  // Différer l'initialisation de la carte pour améliorer le temps de rendu initial (LCP et FCP)
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initMap);
+  } else {
+    // requestIdleCallback permet au thread principal de respirer avant de bloquer sur l'initialisation
+    if ("requestIdleCallback" in window) {
+      window.requestIdleCallback(() => initMap());
+    } else {
+      setTimeout(initMap, 100);
+    }
+  }
 </script>
