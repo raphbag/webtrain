@@ -11,6 +11,11 @@ export default defineConfig({
 		workersDev: true,
 		previewUrls: true,
 		env: {
+			SESSION: bindings.kv(
+				process.env.CLOUDFLARE_SESSION_KV_ID
+					? { id: process.env.CLOUDFLARE_SESSION_KV_ID }
+					: undefined
+			),
 			IDFM_API_KEY: bindings.secret(),
 			SNCF_API_USERNAME: bindings.secret(),
 			SNCF_API_PASSWORD: bindings.text(""),
