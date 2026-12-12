@@ -49,14 +49,16 @@ Build et preview Cloudflare
 
 ```bat
 npx astro build
-npx wrangler versions upload
+npx cf previews deploy
 ```
+
+*(Le nom de la preview utilise par défaut la branche Git/CI courante ; vous pouvez le personnaliser avec `--preview-name <nom>`.)*
 
 Build et production Cloudflare
 
 ```bat
 npx astro build
-npx wrangler@latest deploy
+npx cf deploy
 ```
 
 ## Variables d'environnement
@@ -72,8 +74,7 @@ SNCF_API_PASSWORD=
 
 Pour la production il faut les définir avec :
 ```bat
-wrangler secret put PUBLIC_GOOGLE_MAPS_API_KEY
-wrangler secret put IDFM_API_KEY
-wrangler secret put SNCF_API_USERNAME
-wrangler secret put SNCF_API_PASSWORD
+cf workers secrets update --worker webtrain --type secret_text PUBLIC_GOOGLE_MAPS_API_KEY
+cf workers secrets update --worker webtrain --type secret_text IDFM_API_KEY
+cf workers secrets update --worker webtrain --type secret_text SNCF_API_USERNAME
 ```

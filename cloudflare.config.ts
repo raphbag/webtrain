@@ -13,7 +13,7 @@ export default defineConfig({
 		env: {
 			IDFM_API_KEY: bindings.secret(),
 			SNCF_API_USERNAME: bindings.secret(),
-			SNCF_API_PASSWORD: bindings.secret(),
+			SNCF_API_PASSWORD: bindings.text(""),
 			PUBLIC_GOOGLE_MAPS_API_KEY: bindings.secret(),
 		},
 		observability: {
