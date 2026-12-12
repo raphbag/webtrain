@@ -1,101 +1,94 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
+import { SncfApiError, buildSncfAuthHeaders, extractStopPointUic, fetchSncfNavitia } from '../../../lib/sncf';
+
+export const prerender = false;
+
+const ITEMS_PER_PAGE = 1000;
+const CACHE_TTL_S = 86400;
+const FILTER = encodeURIComponent(
+	'physical_mode.id=physical_mode:Train or physical_mode.id=physical_mode:LongDistanceTrain or physical_mode.id=physical_mode:LocalTrain'
+);
+
+interface StopAreasPage {
+	pagination?: { total_result?: number };
+	stop_areas?: any[];
+}
+
+function jsonError(status: number, error: string): Response {
+	return new Response(JSON.stringify({ error }), {
+		status,
+		headers: { 'Content-Type': 'application/json' }
+	});
+}
 
 export const GET: APIRoute = async () => {
-  try {
-    const sncfApiKey = env.SNCF_API_USERNAME;
-    
-    if (!sncfApiKey) {
-      return new Response(JSON.stringify({ error: 'SNCF_API_USERNAME is not configured' }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
+	try {
+		const headers = buildSncfAuthHeaders(env.SNCF_API_USERNAME, env.SNCF_API_PASSWORD);
+		if (!headers) {
+			return jsonError(500, 'SNCF_API_USERNAME is not configured');
+		}
 
-    const authHeader = 'Basic ' + btoa(sncfApiKey + ':');
-    
-    let allStopAreas: any[] = [];
-    let startPage = 0;
-    const itemsPerPage = 1000;
-    let hasMore = true;
+		const pagePath = (page: number) =>
+			`/stop_areas?filter=${FILTER}&count=${ITEMS_PER_PAGE}&start_page=${page}`;
 
-    // Fetch all SNCF stop areas using Navitia pagination
-    while (hasMore) {
-      const url = `https://api.sncf.com/v1/coverage/sncf/stop_areas?filter=physical_mode.id%3Dphysical_mode%3ATrain%20or%20physical_mode.id%3Dphysical_mode%3ALongDistanceTrain&count=${itemsPerPage}&start_page=${startPage}`;
-      
-      const response = await fetch(url, {
-        headers: {
-          'Authorization': authHeader
-        }
-      });
-      
-      if (!response.ok) {
-        // If we get an error on the first page, throw it. Otherwise, break and use what we have.
-        if (startPage === 0) {
-          return new Response(JSON.stringify({ error: `SNCF API responded with ${response.status}` }), {
-            status: response.status,
-            headers: { 'Content-Type': 'application/json' }
-          });
-        } else {
-          break;
-        }
-      }
+		const first = await fetchSncfNavitia<StopAreasPage>(pagePath(0), headers, {
+			cacheTtl: CACHE_TTL_S,
+			timeoutMs: 15000
+		});
+		const total = Number.parseInt(String(first?.pagination?.total_result || 0), 10) || 0;
+		const pages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
 
-      const data = await response.json() as { stop_areas?: any[] };
-      
-      if (data.stop_areas && data.stop_areas.length > 0) {
-        allStopAreas = allStopAreas.concat(data.stop_areas);
-        startPage++;
-        
-        // Safety break if there's no more data or it returns fewer items than requested
-        if (data.stop_areas.length < itemsPerPage) {
-          hasMore = false;
-        }
-      } else {
-        hasMore = false;
-      }
-    }
+		const stopAreas: any[] = Array.isArray(first?.stop_areas) ? [...first.stop_areas] : [];
+		const rest = await Promise.allSettled(
+			Array.from({ length: pages - 1 }, (_, i) =>
+				fetchSncfNavitia<StopAreasPage>(pagePath(i + 1), headers, { cacheTtl: CACHE_TTL_S, timeoutMs: 15000 })
+			)
+		);
+		for (const result of rest) {
+			if (result.status === 'fulfilled' && Array.isArray(result.value?.stop_areas)) {
+				stopAreas.push(...result.value.stop_areas);
+			}
+		}
 
-    // Normalize response for the map (features as GeoJSON)
-    const normalizedGares = allStopAreas.map((area: any) => {
-      // Navitia coord objects usually have lon and lat
-      const lon = parseFloat(area.coord?.lon || "0");
-      const lat = parseFloat(area.coord?.lat || "0");
+		const seen = new Set<string>();
+		const features: any[] = [];
+		for (const area of stopAreas) {
+			if (!area?.id || seen.has(area.id)) continue;
+			seen.add(area.id);
 
-      if (lon === 0 && lat === 0) {
-        return null; // Skip invalid coordinates
-      }
+			const lon = Number.parseFloat(area.coord?.lon ?? '0');
+			const lat = Number.parseFloat(area.coord?.lat ?? '0');
+			if (!Number.isFinite(lon) || !Number.isFinite(lat) || (lon === 0 && lat === 0)) continue;
 
-      return {
-        type: "Feature",
-        geometry: {
-          type: "Point",
-          coordinates: [lon, lat]
-        },
-        properties: {
-          id: area.id,
-          name: area.name,
-          type: 'sncf'
-        }
-      };
-    }).filter(Boolean);
+			const codeUic = extractStopPointUic(area);
 
-    return new Response(JSON.stringify({
-      type: "FeatureCollection",
-      features: normalizedGares
-    }), {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'public, max-age=86400'
-      }
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({ error: (error as Error).message }), {
-      status: 500,
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    });
-  }
+			features.push({
+				type: 'Feature',
+				geometry: { type: 'Point', coordinates: [lon, lat] },
+				properties: {
+					id: area.id,
+					stop_area_id: area.id,
+					name: area.name,
+					code_uic: codeUic,
+					exploitant: 'SNCF',
+					data_source: 'sncf',
+					type: 'sncf'
+				}
+			});
+		}
+
+		return new Response(JSON.stringify({ type: 'FeatureCollection', features }), {
+			status: 200,
+			headers: {
+				'Content-Type': 'application/json',
+				'Cache-Control': 'public, max-age=86400'
+			}
+		});
+	} catch (error) {
+		if (error instanceof SncfApiError) {
+			return jsonError(error.status, `SNCF API responded with ${error.status}`);
+		}
+		return jsonError(500, (error as Error).message);
+	}
 };

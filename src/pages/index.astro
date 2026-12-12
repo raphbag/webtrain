@@ -31,6 +31,7 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 	
 	// Configuration
 	const REFRESH_INTERVAL_MS = 30000; // Intervalle d'actualisation en millisecondes
+	const TRIP_STATUS_INTERVAL_MS = 120000; // Intervalle de vérification des arrêts supprimés/ajoutés (IDFM)
 	const MIN_ZOOM_FOR_STOPS = 14; // Zoom minimum pour afficher les arrêts (13 = vue région, 15 = très zoomé)
 	const LONG_DISTANCE_FAMILIES = new Set(['TER', 'Intercités', 'TGV', 'Grandes lignes']);
 	
@@ -413,12 +414,15 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 							properties.exploitant = 'SNCF';
 							properties.nom_gares = properties.name;
 							
-							// Extrait le code UIC depuis l'id Navitia (ex: stop_area:SNCF:87113001)
-							const uicMatch = properties.id && typeof properties.id === 'string' ? properties.id.match(/:SNCF:(\d+)/) : null;
-							if (uicMatch) {
-								const uic = uicMatch[1];
-								properties.code_uic = uic;
-								properties.id_ref_zda = uic;
+							// Identifiant stop_area Navitia + éventuel code UIC fourni par /api/sncf/gares.json
+							const sncfStopAreaId = properties.stop_area_id || properties.id || null;
+							const uicFromId = properties.id && typeof properties.id === 'string' ? properties.id.match(/:SNCF:(\d+)/) : null;
+							const sncfUic = properties.code_uic ? String(properties.code_uic) : (uicFromId ? uicFromId[1] : null);
+							if (sncfUic) {
+								properties.code_uic = sncfUic;
+							}
+							if (sncfStopAreaId || sncfUic) {
+								properties.id_ref_zda = sncfStopAreaId || sncfUic;
 							}
 							
 							// Attribuer la ligne SNCF Grandes Lignes par défaut pour le matching
@@ -820,6 +824,8 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 			}
 			
 			// Fonction pour charger les horaires et perturbations
+			let previousSchedules = [];
+			let lastTripStatusCheck = 0;
 			const loadSchedules = async () => {
 				const lineSource = line.properties?.data_source === 'sncf' ? 'sncf' : 'idfm';
 				if (monitoringRef && line.originalRouteId) {
@@ -830,7 +836,7 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 						const idRefZdA = lineSource === 'idfm' && useStopPoint ? monitoringRef.split(':')[3] : null;
 						
 						// Charger dynamiquement le module pour exécuter les requêtes
-						const { fetchStopSchedules, fetchLineDisruptions, generateSchedulesElement } = await window.getStopMonitoring();
+						const { fetchStopSchedules, fetchLineDisruptions, generateSchedulesElement, refreshTripStatuses, carryOverTripStatus } = await window.getStopMonitoring();
 						
 						// Charger horaires et perturbations en parallèle
 						const [allSchedules, disruptions] = await Promise.all([
@@ -848,7 +854,9 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 								idRefZdA,
 								line.routeType,
 								lineSource,
-								line.routeName || null
+								line.routeName || null,
+								properties.stop_code_uic || null,
+								lineSource === 'sncf' ? monitoringRef : null
 							)
 						]);
 						
@@ -864,13 +872,34 @@ const googleMapsApiKey = env.PUBLIC_GOOGLE_MAPS_API_KEY;
 							return;
 						}
 						
-						const schedulesElement = generateSchedulesElement(allSchedules, line.routeType, disruptions);
-						schedulesContainer.innerHTML = '';
-						schedulesContainer.appendChild(schedulesElement);
+						// Conserver les badges arrêts supprimés/ajoutés connus entre deux rafraîchissements
+						carryOverTripStatus(previousSchedules, allSchedules);
+						previousSchedules = allSchedules;
+
+						const renderSchedules = () => {
+							const schedulesElement = generateSchedulesElement(allSchedules, line.routeType, disruptions);
+							schedulesContainer.innerHTML = '';
+							schedulesContainer.appendChild(schedulesElement);
+						};
+						renderSchedules();
+
+						// IDFM : statuts de trajet chargés en différé puis toutes les 2 min (SNCF les fournit déjà)
+						if (lineSource === 'idfm' && Date.now() - lastTripStatusCheck >= TRIP_STATUS_INTERVAL_MS) {
+							lastTripStatusCheck = Date.now();
+							refreshTripStatuses(allSchedules).then((changed) => {
+								if (
+									changed &&
+									currentInfoWindow === infoWindow &&
+									!schedulesContainer.querySelector('.journey-timeline-wrapper')
+								) {
+									renderSchedules();
+								}
+							});
+						}
 					} catch (error) {
 						console.error('Erreur chargement horaires:', error);
 						if (window.showToast) {
-							window.showToast('Impossible de se connecter au réseau IDFM', 'error');
+							window.showToast(lineSource === 'sncf' ? 'Impossible de se connecter au réseau SNCF' : 'Impossible de se connecter au réseau IDFM', 'error');
 						}
 						if (currentInfoWindow !== infoWindow) return;
 						schedulesContainer.innerHTML = '';

@@ -26,6 +26,15 @@ interface Schedule {
 	lineRef?: string;
 	hasDeletedStop?: boolean;
 	hasAddedStop?: boolean;
+	// Champs spécifiques SNCF (Navitia + SIRI Lite)
+	dataSource?: 'idfm' | 'sncf';
+	source?: string;
+	trainNumber?: string | null;
+	commercialMode?: string | null;
+	isRealtime?: boolean;
+	delayMinutes?: number | null;
+	disruptionReason?: string | null;
+	stopCodeUic?: string | null;
 }
 
 interface Disruption {
@@ -80,6 +89,8 @@ function cleanLineRef(lineRef: string): string | null {
 export async function refreshTripStatuses(schedules: Schedule[]): Promise<boolean> {
 	const uniqueRefs = new Map<string, { ref: string; lineRef: string; group: Schedule[] }>();
 	for (const s of schedules) {
+		// Les horaires SNCF portent déjà leurs statuts (suppression/ajout d'arrêt) depuis l'API horaires.
+		if (s.dataSource === 'sncf') continue;
 		if (s.vehicleJourneyRef && s.lineRef) {
 			const key = `${s.vehicleJourneyRef}|${s.lineRef}`;
 			let entry = uniqueRefs.get(key);
@@ -153,18 +164,33 @@ export async function fetchStopSchedules(monitoringRef: string, lineRef: string,
 		console.log('  LineRef (idrefligc de la ligne):', cleanedLineRef);
 		console.log('  Source de données:', dataSource);
 		
-		let url = `/api/${dataSource}/horaires.json?monitoringRef=${encodeURIComponent(cleanedMonitoringRef)}`;
-		if (cleanedLineRef) {
-			url += `&lineRef=${encodeURIComponent(cleanedLineRef)}&lineCode=${encodeURIComponent(cleanedLineRef)}`;
-		}
-		if (stopCodeUic) {
-			url += `&stopCodeUic=${encodeURIComponent(stopCodeUic)}`;
-		}
-		if (stopName) {
-			url += `&stopName=${encodeURIComponent(stopName)}`;
-		}
-		if (routeName) {
-			url += `&lineName=${encodeURIComponent(routeName)}`;
+		let url: string;
+		if (dataSource === 'sncf') {
+			// Pour la SNCF, on envoie stopAreaId (Navitia NeTEx/IDFM), stopCodeUic et stopName
+			url = `/api/sncf/horaires.json?monitoringRef=${encodeURIComponent(cleanedMonitoringRef)}&limit=${MAX_SCHEDULES_RAIL}`;
+			if (cleanedMonitoringRef.startsWith('stop_area:')) {
+				url += `&stopAreaId=${encodeURIComponent(cleanedMonitoringRef)}`;
+			}
+			if (stopCodeUic) {
+				url += `&stopCodeUic=${encodeURIComponent(stopCodeUic)}`;
+			}
+			if (stopName) {
+				url += `&stopName=${encodeURIComponent(stopName)}`;
+			}
+		} else {
+			url = `/api/${dataSource}/horaires.json?monitoringRef=${encodeURIComponent(cleanedMonitoringRef)}`;
+			if (cleanedLineRef) {
+				url += `&lineRef=${encodeURIComponent(cleanedLineRef)}&lineCode=${encodeURIComponent(cleanedLineRef)}`;
+			}
+			if (stopCodeUic) {
+				url += `&stopCodeUic=${encodeURIComponent(stopCodeUic)}`;
+			}
+			if (stopName) {
+				url += `&stopName=${encodeURIComponent(stopName)}`;
+			}
+			if (routeName) {
+				url += `&lineName=${encodeURIComponent(routeName)}`;
+			}
 		}
 		
 		const response = await fetch(url);
@@ -177,8 +203,8 @@ export async function fetchStopSchedules(monitoringRef: string, lineRef: string,
 		
 		// Si la source est SNCF, les données sont déjà formatées et parsées par l'API Route
 		if (dataSource === 'sncf' && data.schedules) {
-			console.log('✅ Horaires récupérés (SNCF):', data.schedules.length, 'passages trouvés');
-			return data.schedules;
+			console.log('✅ Horaires récupérés (SNCF):', data.schedules.length, 'passages trouvés', `(${data.source})`);
+			return (data.schedules as Schedule[]).map((schedule) => ({ ...schedule, dataSource: 'sncf' as const }));
 		}
 		
 		console.log('✅ Horaires récupérés:', data.Siri?.ServiceDelivery?.StopMonitoringDelivery?.[0]?.MonitoredStopVisit?.length || 0, 'passages trouvés');
@@ -292,18 +318,18 @@ function parseSchedulesData(data: any, requestedLineRef: string | null = null): 
 /**
  * Récupère les perturbations pour une ligne et un arrêt spécifique
  */
-export async function fetchLineDisruptions(lineRef: string, idRefZdA: string | null = null, routeType: string | null = null, dataSource: string = 'idfm', routeName: string | null = null): Promise<Disruption[]> {
+export async function fetchLineDisruptions(lineRef: string, idRefZdA: string | null = null, routeType: string | null = null, dataSource: string = 'idfm', routeName: string | null = null, stopCodeUic: string | null = null, stopAreaId: string | null = null): Promise<Disruption[]> {
 	try {
 		const cleanedLineRef = cleanLineRef(lineRef);
 		
-		if (!cleanedLineRef) {
+		if (!cleanedLineRef && !(dataSource === 'sncf' && (stopAreaId || stopCodeUic))) {
 			console.warn('LineRef invalide:', lineRef);
 			return [];
 		}
 		
 		console.log('📡 Récupération perturbations depuis le serveur');
 		
-		let url = `/api/${dataSource}/perturbations.json?lineRef=${encodeURIComponent(cleanedLineRef)}`;
+		let url = `/api/${dataSource}/perturbations.json?lineRef=${encodeURIComponent(cleanedLineRef || '')}`;
 		if (idRefZdA) {
 			url += `&idRefZdA=${encodeURIComponent(idRefZdA)}`;
 		}
@@ -312,6 +338,15 @@ export async function fetchLineDisruptions(lineRef: string, idRefZdA: string | n
 		}
 		if (routeName) {
 			url += `&lineName=${encodeURIComponent(routeName)}`;
+		}
+		if (dataSource === 'sncf') {
+			if (stopAreaId) {
+				url += `&stopAreaId=${encodeURIComponent(stopAreaId)}`;
+			}
+			if (stopCodeUic) {
+				// Les perturbations SNCF sont récupérées par gare (stopAreaId / code UIC), pas par code de ligne RFN
+				url += `&stopCodeUic=${encodeURIComponent(stopCodeUic)}`;
+			}
 		}
 		
 		console.log('📡 URL:', url);
@@ -357,7 +392,7 @@ function parseDisruptionsData(data: any): Disruption[] {
 			const messages = disruption.messages || [];
 			const applicationPeriods = disruption.application_periods || [];
 			const tags = disruption.tags || [];
-			const disruptionId = disruption.disruption_id;
+			const disruptionId = disruption.disruption_id || disruption.id;
 			const updatedAt = disruption.updated_at;
 			
 			// Filtrer les perturbations avec le tag "Ascenseur"
@@ -383,17 +418,20 @@ function parseDisruptionsData(data: any): Disruption[] {
 				msg.channel && msg.channel.types?.includes('web')
 			);
 			
-			// Vérifier qu'on a au moins un message pids ou title
-			if (!pidsMessage && !titleMessage) {
+			// Vérifier qu'on a au moins un message pids ou title (repli sur le message web / premier message)
+			const fallbackMessage = (!pidsMessage && !titleMessage)
+				? (webMessage || messages.find((msg: any) => msg?.text))
+				: null;
+			if (!pidsMessage && !titleMessage && !fallbackMessage) {
 				return; // Skip si pas de message principal
 			}
 			
-			// Vérifier qu'il y a des périodes d'application et un message
+			// Une perturbation active sans période explicite est considérée comme en cours
 			const hasApplicationPeriods = applicationPeriods.length > 0;
 			
 			// Vérifier que la perturbation est actuellement active (dans une période d'application)
 			const now = new Date();
-			const isCurrentlyActive = applicationPeriods.some((period: any) => {
+			const isCurrentlyActive = !hasApplicationPeriods || applicationPeriods.some((period: any) => {
 				if (!period.begin || !period.end) return false;
 				
 				// Convertir les dates du format YYYYMMDDTHHMMSS en Date
@@ -413,16 +451,17 @@ function parseDisruptionsData(data: any): Disruption[] {
 				return now >= begin && now <= end;
 			});
 			
-			if (status === 'active' && hasApplicationPeriods && isCurrentlyActive) {
+			if (status === 'active' && isCurrentlyActive) {
+				const rawColor: string = severity.color || '';
 				const disruptionData: Disruption = {
 					disruptionId: disruptionId,
 					status: status,
 					severity: severity.name || 'Information',
 					effect: severity.effect || 'UNKNOWN_EFFECT',
 					priority: severity.priority || 4,
-					color: severity.color || '',
+					color: /^[0-9a-fA-F]{6}$/.test(rawColor) ? `#${rawColor}` : rawColor,
 					pidsText: pidsMessage?.text || '',
-					titleText: titleMessage?.text || '',
+					titleText: titleMessage?.text || fallbackMessage?.text || '',
 					webText: webMessage?.text || '',
 					applicationPeriods: applicationPeriods,
 					updatedAt: updatedAt
@@ -725,10 +764,11 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 			tr.className += ' text-red-600';
 		}
 		
-		if (schedule.vehicleJourneyRef) {
+		const journeyId = schedule.vehicleJourneyRef || (schedule.dataSource === 'sncf' ? schedule.trainNumber : null);
+		if (journeyId) {
 			tr.className += ' cursor-pointer hover:bg-blue-50/80';
 			tr.onclick = () => {
-				renderJourneyDetails(schedule.vehicleJourneyRef!, schedule, tableWrapper);
+				renderJourneyDetails(journeyId, schedule, tableWrapper);
 			};
 		}
 		
@@ -762,6 +802,15 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 			trainIcon.className = 'h-3.5 w-3.5';
 			trainIcon.title = 'Train à quai';
 			timeContainer.appendChild(trainIcon);
+		}
+
+		// Horaire planifié uniquement (hors fenêtre temps réel) pour la SNCF
+		if (schedule.dataSource === 'sncf' && schedule.isRealtime === false && !isCancelled) {
+			const theoreticalBadge = document.createElement('span');
+			theoreticalBadge.className = 'rounded bg-slate-100 px-1 py-0.5 text-[9px] font-medium text-slate-500';
+			theoreticalBadge.textContent = 'Théorique';
+			theoreticalBadge.title = "Horaire planifié, pas encore d'information temps réel";
+			timeContainer.appendChild(theoreticalBadge);
 		}
 
 		// Badges de perturbations à droite, empilés si les deux sont présents
@@ -816,6 +865,13 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 		destSpan.textContent = tableType === 'departure' ? (schedule.destination || 'Inconnu') : (schedule.origin || 'Inconnu');
 		destContainer.appendChild(destSpan);
 		
+		if (schedule.commercialMode) {
+			const modeSpan = document.createElement('span');
+			modeSpan.className = 'rounded-md bg-slate-800 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white';
+			modeSpan.textContent = schedule.commercialMode;
+			destContainer.appendChild(modeSpan);
+		}
+		
 		if (journeyNote) {
 			const noteSpan = document.createElement('span');
 			noteSpan.className = 'rounded-md bg-blue-50 px-1.5 py-0.5 text-[10px] italic text-blue-700';
@@ -824,6 +880,16 @@ function createSchedulesTable(schedules: Schedule[], maxSchedules: number, showP
 		}
 		
 		tdDest.appendChild(destContainer);
+		
+		// Motif de la perturbation (SNCF) pour les trains annulés ou en retard
+		const delayMinutes = typeof schedule.delayMinutes === 'number' ? schedule.delayMinutes : 0;
+		if (schedule.disruptionReason && (isCancelled || delayMinutes >= 5 || schedule.hasDeletedStop)) {
+			const reasonDiv = document.createElement('div');
+			reasonDiv.className = 'mt-0.5 max-w-[220px] truncate text-[10px] font-normal not-italic text-orange-700';
+			reasonDiv.textContent = schedule.disruptionReason;
+			reasonDiv.title = schedule.disruptionReason;
+			tdDest.appendChild(reasonDiv);
+		}
 		tr.appendChild(tdDest);
 		
 		if (showPlatform) {
@@ -971,8 +1037,17 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 	`;
 	tableWrapper.appendChild(timelineWrapper);
 
-	const lineParam = schedule.lineRef ? `&line=${encodeURIComponent(schedule.lineRef)}` : '';
-	const fetchUrl = `/api/idfm/trajet.json?id=${encodeURIComponent(uuid)}${lineParam}`;
+	const isSncf = schedule.dataSource === 'sncf';
+	let fetchUrl: string;
+	if (isSncf) {
+		fetchUrl = `/api/sncf/trajet.json?id=${encodeURIComponent(uuid)}`;
+		if (schedule.trainNumber) {
+			fetchUrl += `&trainNumber=${encodeURIComponent(schedule.trainNumber)}`;
+		}
+	} else {
+		const lineParam = schedule.lineRef ? `&line=${encodeURIComponent(schedule.lineRef)}` : '';
+		fetchUrl = `/api/idfm/trajet.json?id=${encodeURIComponent(uuid)}${lineParam}`;
+	}
 
 	try {
 		const res = await fetch(fetchUrl);
@@ -999,7 +1074,14 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 		
 		const timelineHeader = document.createElement("div");
 		timelineHeader.className = "bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600 border-b border-slate-200";
-		timelineHeader.innerHTML = `Trajet ${schedule.journeyNote ? `<span class="bg-blue-100 text-blue-800 px-1 py-0.5 rounded">${schedule.journeyNote}</span>` : ""} vers <b>${schedule.destination}</b>`;
+		const headerNote = schedule.journeyNote || data.trainNumber || '';
+		const headerMode = isSncf && (data.commercialMode || schedule.commercialMode)
+			? `<span class="bg-slate-800 text-white px-1 py-0.5 rounded text-[9px] font-bold uppercase mr-1">${data.commercialMode || schedule.commercialMode}</span>`
+			: '';
+		const headerDirection = schedule.type === 'arrival'
+			? `en provenance de <b>${schedule.origin || data.origin || 'Inconnu'}</b>`
+			: `vers <b>${schedule.destination || data.destination || 'Inconnu'}</b>`;
+		timelineHeader.innerHTML = `${headerMode}Trajet ${headerNote ? `<span class="bg-blue-100 text-blue-800 px-1 py-0.5 rounded">${headerNote}</span>` : ""} ${headerDirection}`;
 		container.appendChild(timelineHeader);
 
 		const disruptionNotice = document.createElement("div");
@@ -1033,9 +1115,19 @@ async function renderJourneyDetails(uuid: string, schedule: Schedule, tableWrapp
 				disruptionNotice.classList.add("hidden");
 			}
 
+			if (data.disruptionReason) {
+				const reason = `Motif : ${data.disruptionReason}`;
+				disruptionNotice.textContent = disruptionNotice.classList.contains("hidden")
+					? reason
+					: `${disruptionNotice.textContent} — ${reason}`;
+				if (disruptionNotice.classList.contains("hidden")) {
+					disruptionNotice.className = "border-b border-orange-200 bg-orange-50 px-3 py-1.5 text-[10px] font-semibold text-orange-800";
+				}
+			}
+
 			// Find the index of the first upcoming stop.
-			// In SIRI ET, stops already departed by the train are omitted, so upcoming stops have stop.realtime === true.
-			let firstFutureIdx = data.stops.findIndex((stop: any) => stop.realtime === true);
+			// SIRI : les arrêts déjà desservis (RecordedCall) sont marqués passed ; sinon (IDFM) ils sont absents du flux temps réel.
+			let firstFutureIdx = data.stops.findIndex((stop: any) => stop.passed !== true && stop.realtime === true);
 			if (firstFutureIdx === -1) {
 				// Fallback if real-time ET is unavailable or train completed: compare times against now
 				firstFutureIdx = data.stops.findIndex((stop: any) => {
