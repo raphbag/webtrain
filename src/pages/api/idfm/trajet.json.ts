@@ -149,9 +149,9 @@ function getStopIdentifiers(stop: NavitiaStopTime['stop_point'] | NavitiaImpacte
 	return identifiers;
 }
 
-function getDeletedStopIdentifiers(disruptions: NavitiaDisruption[], vehicleJourneyId: string): Set<string> {
+function getDeletedStops(disruptions: NavitiaDisruption[], vehicleJourneyId: string): NavitiaImpactedStop[] {
 	const normalizedUuid = vehicleJourneyId.toLowerCase();
-	const deletedStopIds = new Set<string>();
+	const deletedStops: NavitiaImpactedStop[] = [];
 
 	for (const disruption of disruptions) {
 		if (disruption.status && disruption.status !== 'active') continue;
@@ -167,14 +167,12 @@ function getDeletedStopIdentifiers(disruptions: NavitiaDisruption[], vehicleJour
 					impactedStop.departure_status?.toLowerCase() === 'deleted';
 				if (!isDeleted) continue;
 
-				for (const stopId of getStopIdentifiers(impactedStop.stop_point)) {
-					deletedStopIds.add(stopId);
-				}
+				deletedStops.push(impactedStop);
 			}
 		}
 	}
 
-	return deletedStopIds;
+	return deletedStops;
 }
 
 function getAddedStops(disruptions: NavitiaDisruption[], vehicleJourneyId: string): NavitiaImpactedStop[] {
@@ -309,8 +307,15 @@ export const GET: APIRoute = async ({ url }) => {
 		}
 
 		// Les suppressions et ajouts sont extraits des disruptions du vehicle journey.
-		const deletedStopIds = getDeletedStopIdentifiers(disruptions, vehicleJourneyId);
+		const deletedStops = getDeletedStops(disruptions, vehicleJourneyId);
 		const addedStops = getAddedStops(disruptions, vehicleJourneyId);
+
+		const deletedStopIds = new Set<string>();
+		for (const deletedStop of deletedStops) {
+			for (const id of getStopIdentifiers(deletedStop.stop_point)) {
+				deletedStopIds.add(id);
+			}
+		}
 
 		// Créer un Set des identifiants d'arrêts ajoutés pour comparaison
 		const addedStopIds = new Set<string>();
@@ -321,26 +326,21 @@ export const GET: APIRoute = async ({ url }) => {
 			}
 		}
 
-		// Trouver les arrêts qui sont uniquement supprimés (pas réajoutés)
-		const deletedOnlyIds = new Set<string>();
-		for (const id of deletedStopIds) {
-			if (!addedStopIds.has(id)) {
-				deletedOnlyIds.add(id);
-			}
-		}
-
-		// Trouver les arrêts qui sont uniquement ajoutés (pas supprimés avant)
-		const addedOnlyIds = new Set<string>();
-		for (const id of addedStopIds) {
-			if (!deletedStopIds.has(id)) {
-				addedOnlyIds.add(id);
-			}
-		}
+		// Comparaison arrêt par arrêt (et non identifiant par identifiant) : un arrêt à la fois
+		// supprimé et ajouté (ex: changement de quai temps réel) n'est ni supprimé ni ajouté.
+		const hasDeletedStop = deletedStops.some((stop) => {
+			const identifiers = getStopIdentifiers(stop.stop_point);
+			return identifiers.size > 0 && ![...identifiers].some((id) => addedStopIds.has(id));
+		});
+		const hasAddedStop = addedStops.some((stop) => {
+			const identifiers = getStopIdentifiers(stop.stop_point);
+			return identifiers.size > 0 && ![...identifiers].some((id) => deletedStopIds.has(id));
+		});
 
 		if (summaryOnly) {
 			return json({
-				hasDeletedStop: deletedOnlyIds.size > 0,
-				hasAddedStop: addedOnlyIds.size > 0
+				hasDeletedStop,
+				hasAddedStop
 			}, 200, 120);
 		}
 
@@ -458,8 +458,8 @@ export const GET: APIRoute = async ({ url }) => {
 
 		return json({
 			name: matchingSiriJourney?.DatedVehicleJourneyRef?.value || navitiaJourney.name || '',
-			hasDeletedStop: deletedStopIds.size > 0,
-			hasAddedStop: addedStops.length > 0,
+			hasDeletedStop,
+			hasAddedStop,
 			stops
 		}, 200, 120);
 	} catch (error) {
